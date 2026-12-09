@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import html
@@ -29,12 +30,20 @@ BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
 
-# /var/data on Linux/Railway; ./data when testing on Windows without DATA_DIR.
+# /var/data on Linux/Railway for persistent DB + custom covers; ./data on Windows.
 DEFAULT_DATA_DIR = "/var/data" if os.name != "nt" else str(BASE_DIR / "data")
 DATA_DIR = Path(os.getenv("DATA_DIR", DEFAULT_DATA_DIR))
-CACHE_DIR = DATA_DIR / "cache"
+# Store disposable video/image caches in ephemeral /tmp on Linux/Railway so the 500 MB persistent volume never fills up!
+DEFAULT_CACHE_ROOT = (
+    str(Path(tempfile.gettempdir()) / "drive-video-streaming-cache")
+    if os.name != "nt"
+    else str(DATA_DIR)
+)
+CACHE_ROOT = Path(os.getenv("CACHE_DIR", DEFAULT_CACHE_ROOT))
+CACHE_DIR = CACHE_ROOT / "cache"
 SUBTITLE_CACHE_DIR = CACHE_DIR / "_subtitles"
-IMAGE_CACHE_DIR = DATA_DIR / "images"
+IMAGE_CACHE_DIR = CACHE_ROOT / "images"
+COVERS_DIR = DATA_DIR / "covers"
 DB_FILE = DATA_DIR / "progress.db"
 LOCAL_SERVICE_ACCOUNT_FILE = BASE_DIR / "service-account.json"
 
@@ -42,13 +51,16 @@ SITE_NAME = os.getenv("SITE_NAME", "Rạp Nhà").strip() or "Rạp Nhà"
 DRIVE_ROOT_FOLDER_ID = os.getenv("DRIVE_ROOT_FOLDER_ID", "1-l0SF3-SpaN3GopA5R2Aezqc17y539C9")
 DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files/"
 CHUNK_SIZE = 8 * 1024 * 1024
-MAX_CACHE_TOTAL = int(os.getenv("MAX_CACHE_BYTES", str(2 * 1024 * 1024 * 1024)))
-MAX_IMAGE_CACHE_TOTAL = int(os.getenv("MAX_IMAGE_CACHE_BYTES", str(256 * 1024 * 1024)))
+# Tuned for Railway's 500 MB volume by default (~240 MiB video cache + ~36 MiB image cache + >=96 MiB free reserve).
+MAX_CACHE_TOTAL = int(os.getenv("MAX_CACHE_BYTES", str(240 * 1024 * 1024)))
+MAX_IMAGE_CACHE_TOTAL = int(os.getenv("MAX_IMAGE_CACHE_BYTES", str(36 * 1024 * 1024)))
+MIN_FREE_DISK_BYTES = int(os.getenv("MIN_FREE_DISK_BYTES", str(96 * 1024 * 1024)))
+MAX_CUSTOM_COVER_BYTES = 1024 * 1024
 MAX_SUBTITLE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_INFO_BYTES = 256 * 1024
-PREFETCH_CHUNKS = 2
-PREFETCH_WORKERS = 3
+PREFETCH_CHUNKS = 1
+PREFETCH_WORKERS = 2
 LIBRARY_TTL = 60
 REFRESH_COOLDOWN = 15
 METADATA_TTL = 300
@@ -138,6 +150,28 @@ class ProgressPayload(BaseModel):
     completed: bool = False
 
 
+class CustomMetaPayload(BaseModel):
+    title: str = ""
+    alt_title: str = ""
+    year: int | None = None
+    rating: float | None = None
+    genres: list[str] | str = []
+    tagline: str = ""
+    overview: str = ""
+    poster_url: str = ""
+    backdrop_url: str = ""
+    poster_data: str = ""
+    backdrop_data: str = ""
+    clear_poster: bool = False
+    clear_backdrop: bool = False
+    intro_start: float | None = None
+    intro_end: float | None = None
+
+
+class TmdbSettingPayload(BaseModel):
+    api_key: str = ""
+
+
 storage_lock = threading.Lock()
 storage_initialized = False
 
@@ -160,6 +194,8 @@ last_manual_refresh = 0.0
 refresh_cooldown_lock = threading.Lock()
 
 title_meta = {}
+custom_meta = {}
+app_settings = {}
 meta_lock = threading.Lock()
 enrich_guard = threading.Lock()
 enrich_pending = False
@@ -173,17 +209,62 @@ scan_executor = ThreadPoolExecutor(max_workers=4)
 # Storage
 # ---------------------------------------------------------------------------
 
-def _activate_data_dir(target_dir: Path):
-    global DATA_DIR, CACHE_DIR, SUBTITLE_CACHE_DIR, IMAGE_CACHE_DIR, DB_FILE
+def _purge_temp_files(*directories: Path):
+    for directory in directories:
+        if not directory.exists():
+            continue
+        for tmp in directory.rglob("*.tmp"):
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _remove_dir_contents_and_self(path: Path):
+    if not path.exists():
+        return
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _activate_data_dir(target_dir: Path, cache_root: Path = None):
+    global DATA_DIR, CACHE_ROOT, CACHE_DIR, SUBTITLE_CACHE_DIR, IMAGE_CACHE_DIR, COVERS_DIR, DB_FILE
     DATA_DIR = target_dir
-    CACHE_DIR = DATA_DIR / "cache"
+    if cache_root is not None:
+        CACHE_ROOT = cache_root
+    elif os.getenv("CACHE_DIR"):
+        CACHE_ROOT = Path(os.getenv("CACHE_DIR"))
+    elif os.name != "nt":
+        CACHE_ROOT = Path(tempfile.gettempdir()) / "drive-video-streaming-cache"
+    else:
+        CACHE_ROOT = DATA_DIR
+
+    CACHE_DIR = CACHE_ROOT / "cache"
     SUBTITLE_CACHE_DIR = CACHE_DIR / "_subtitles"
-    IMAGE_CACHE_DIR = DATA_DIR / "images"
+    IMAGE_CACHE_DIR = CACHE_ROOT / "images"
+    COVERS_DIR = DATA_DIR / "covers"
     DB_FILE = DATA_DIR / "progress.db"
+
+    # Rescue maxed-out 500 MB Railway volumes FIRST: wipe legacy cache/images folders inside DATA_DIR
+    # when ephemeral CACHE_ROOT is separated from persistent DATA_DIR.
+    try:
+        separated = CACHE_ROOT.resolve() != DATA_DIR.resolve()
+    except OSError:
+        separated = CACHE_ROOT != DATA_DIR
+    if separated:
+        _remove_dir_contents_and_self(DATA_DIR / "cache")
+        _remove_dir_contents_and_self(DATA_DIR / "images")
+
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     SUBTITLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    COVERS_DIR.mkdir(parents=True, exist_ok=True)
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _purge_temp_files(CACHE_DIR, IMAGE_CACHE_DIR, COVERS_DIR)
+    evict_cache()
+    evict_images()
     probe = DATA_DIR / ".write_probe"
     probe.write_bytes(b"ok")
     probe.unlink(missing_ok=True)
@@ -200,9 +281,11 @@ def ensure_storage():
             _activate_data_dir(DATA_DIR)
         except OSError:
             fallback = Path(tempfile.gettempdir()) / "drive-video-streaming"
-            _activate_data_dir(fallback)
+            _activate_data_dir(fallback, cache_root=fallback)
         init_db()
         load_title_meta()
+        load_custom_meta()
+        load_app_settings()
         storage_initialized = True
 
 
@@ -210,9 +293,26 @@ def db_connect():
     return sqlite3.connect(DB_FILE, timeout=30)
 
 
+def _run_db_write(callback):
+    for attempt in range(2):
+        connection = db_connect()
+        try:
+            result = callback(connection)
+            connection.commit()
+            return result
+        except sqlite3.OperationalError:
+            if attempt == 0:
+                # Emergency cache shrink if SQLite hits disk full
+                evict_cache(force_limit=MAX_CACHE_TOTAL // 2)
+                evict_images(force_limit=0)
+                continue
+            raise
+        finally:
+            connection.close()
+
+
 def init_db():
-    connection = db_connect()
-    try:
+    def _setup(connection):
         try:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
@@ -246,9 +346,21 @@ def init_db():
             "updated_at INTEGER NOT NULL"
             ")"
         )
-        connection.commit()
-    finally:
-        connection.close()
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS custom_meta ("
+            "title_key TEXT PRIMARY KEY, "
+            "data TEXT NOT NULL, "
+            "updated_at INTEGER NOT NULL"
+            ")"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS app_settings ("
+            "key TEXT PRIMARY KEY, "
+            "value TEXT NOT NULL"
+            ")"
+        )
+
+    _run_db_write(_setup)
 
 
 def load_title_meta():
@@ -269,16 +381,93 @@ def load_title_meta():
 
 
 def save_title_meta(key, data):
-    connection = db_connect()
-    try:
-        connection.execute(
+    _run_db_write(
+        lambda conn: conn.execute(
             "INSERT INTO title_meta (title_key, data, updated_at) VALUES (?, ?, ?) "
             "ON CONFLICT(title_key) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
             (key, json.dumps(data, ensure_ascii=False), int(time.time())),
         )
-        connection.commit()
+    )
+
+
+def load_custom_meta():
+    connection = db_connect()
+    try:
+        rows = connection.execute("SELECT title_key, data, updated_at FROM custom_meta").fetchall()
     finally:
         connection.close()
+    loaded = {}
+    for key, raw, updated_at in rows:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                parsed["updated_at"] = int(updated_at or 0)
+                loaded[key] = parsed
+        except (TypeError, ValueError):
+            continue
+    with meta_lock:
+        custom_meta.clear()
+        custom_meta.update(loaded)
+
+
+def save_custom_meta_db(key, data):
+    now = int(time.time())
+    payload = dict(data)
+    payload["updated_at"] = now
+    _run_db_write(
+        lambda conn: conn.execute(
+            "INSERT INTO custom_meta (title_key, data, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(title_key) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            (key, json.dumps(payload, ensure_ascii=False), now),
+        )
+    )
+    with meta_lock:
+        custom_meta[key] = payload
+    return payload
+
+
+def delete_custom_meta_db(key):
+    _run_db_write(lambda conn: conn.execute("DELETE FROM custom_meta WHERE title_key=?", (key,)))
+    with meta_lock:
+        old = custom_meta.pop(key, None)
+    if old:
+        for field in ("poster_file", "backdrop_file"):
+            fname = old.get(field)
+            if fname:
+                try:
+                    (COVERS_DIR / fname).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def load_app_settings():
+    connection = db_connect()
+    try:
+        rows = connection.execute("SELECT key, value FROM app_settings").fetchall()
+    finally:
+        connection.close()
+    with meta_lock:
+        app_settings.clear()
+        for k, v in rows:
+            app_settings[k] = v
+
+
+def save_app_setting(key, value):
+    if value:
+        _run_db_write(
+            lambda conn: conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+        )
+    else:
+        _run_db_write(lambda conn: conn.execute("DELETE FROM app_settings WHERE key=?", (key,)))
+    with meta_lock:
+        if value:
+            app_settings[key] = value
+        else:
+            app_settings.pop(key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -847,17 +1036,27 @@ def build_library(force=False):
 # Metadata enrichment (info.json on Drive + optional TMDB)
 # ---------------------------------------------------------------------------
 
+def _active_tmdb_key():
+    with meta_lock:
+        saved = str(app_settings.get("tmdb_api_key") or "").strip()
+    return saved or TMDB_API_KEY
+
+
 def tmdb_enabled():
-    return bool(TMDB_API_KEY or TMDB_READ_TOKEN)
+    return bool(_active_tmdb_key() or TMDB_READ_TOKEN)
 
 
 def tmdb_get(path, params):
     params = dict(params or {})
     headers = {"Accept": "application/json"}
-    if TMDB_READ_TOKEN:
+    api_key = _active_tmdb_key()
+    if TMDB_READ_TOKEN and not api_key:
         headers["Authorization"] = "Bearer " + TMDB_READ_TOKEN
+    elif api_key and len(api_key) > 60:
+        # Support both v3 API key (32 hex chars) and v4 Read Access Token JWT pasted into the same box
+        headers["Authorization"] = "Bearer " + api_key
     else:
-        params["api_key"] = TMDB_API_KEY
+        params["api_key"] = api_key
     response = get_session().get("https://api.themoviedb.org/3" + path, params=params, headers=headers, timeout=(5, 15))
     try:
         if response.status_code != 200:
@@ -1031,14 +1230,31 @@ def schedule_enrichment(force=False):
 def merged_meta(key):
     with meta_lock:
         raw = title_meta.get(key)
-    if not raw:
-        return {}
+        custom = dict(custom_meta.get(key) or {})
     merged = {}
-    for source in (raw.get("tmdb") or {}, raw.get("info") or {}):
-        for field, value in source.items():
-            if value not in (None, "", []):
-                merged[field] = value
+    if raw:
+        for source in (raw.get("tmdb") or {}, raw.get("info") or {}):
+            for field, value in source.items():
+                if value not in (None, "", []):
+                    merged[field] = value
+    for field in ("title", "alt_title", "year", "rating", "genres", "tagline", "overview", "intro_start", "intro_end"):
+        value = custom.get(field)
+        if value not in (None, "", []):
+            merged[field] = value
     return merged
+
+
+def _custom_cover_url(custom, kind):
+    if not custom:
+        return None
+    ver = int(custom.get("updated_at") or 0)
+    file_name = custom.get(f"{kind}_file")
+    if file_name:
+        return f"/img/cover/{file_name}" + (f"?v={ver}" if ver else "")
+    ext_url = str(custom.get(f"{kind}_url") or "").strip()
+    if ext_url.startswith(("https://", "http://", "/img/")):
+        return ext_url
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1076,12 +1292,18 @@ def public_video(item):
 
 def public_title(entry, include_episodes=True):
     meta = merged_meta(entry["key"])
+    with meta_lock:
+        custom = dict(custom_meta.get(entry["key"]) or {})
+
     display = meta.get("title") or entry["title"]
     alt_title = None
-    for candidate in (meta.get("tmdb_title"), meta.get("original_title")):
+    for candidate in (meta.get("alt_title"), meta.get("tmdb_title"), meta.get("original_title")):
         if candidate and fold(candidate) != fold(display):
             alt_title = candidate
             break
+
+    custom_poster = _custom_cover_url(custom, "poster")
+    custom_backdrop = _custom_cover_url(custom, "backdrop")
 
     data = {
         "key": entry["key"],
@@ -1094,9 +1316,12 @@ def public_title(entry, include_episodes=True):
         "tagline": meta.get("tagline", ""),
         "genres": meta.get("genres") or [],
         "rating": meta.get("rating"),
-        "poster": img_url(entry.get("poster_img")) or tmdb_img_url(meta.get("poster_path"), "w500"),
-        "backdrop": img_url(entry.get("backdrop_img")) or tmdb_img_url(meta.get("backdrop_path"), "w1280"),
+        "poster": custom_poster or img_url(entry.get("poster_img")) or tmdb_img_url(meta.get("poster_path"), "w500"),
+        "backdrop": custom_backdrop or img_url(entry.get("backdrop_img")) or tmdb_img_url(meta.get("backdrop_path"), "w1280"),
         "modified_time": entry.get("modified_time", ""),
+        "has_custom_meta": bool(custom),
+        "custom_poster_url": str(custom.get("poster_url") or ""),
+        "custom_backdrop_url": str(custom.get("backdrop_url") or ""),
     }
 
     if entry["kind"] == "movie":
@@ -1278,7 +1503,32 @@ def get_cache_stats():
     return directory_stats(CACHE_DIR, "chunk_*.bin")
 
 
-def evict_directory(directory, pattern, limit, lock):
+def get_disk_usage(target_dir: Path = None):
+    target = target_dir or DATA_DIR
+    if not target.exists():
+        target = target.parent if target.parent.exists() else BASE_DIR
+    try:
+        usage = shutil.disk_usage(target)
+        return usage.total, usage.used, usage.free
+    except OSError:
+        return 0, 0, 0
+
+
+def effective_video_limit():
+    total, _, _ = get_disk_usage(CACHE_DIR)
+    if total > 0:
+        return max(32 * 1024 * 1024, min(MAX_CACHE_TOTAL, int(total * 0.52)))
+    return MAX_CACHE_TOTAL
+
+
+def effective_image_limit():
+    total, _, _ = get_disk_usage(IMAGE_CACHE_DIR)
+    if total > 0:
+        return max(8 * 1024 * 1024, min(MAX_IMAGE_CACHE_TOTAL, int(total * 0.09)))
+    return MAX_IMAGE_CACHE_TOTAL
+
+
+def evict_directory(directory, pattern, limit, lock, extra_needed=0):
     with lock:
         if not directory.exists():
             return
@@ -1291,27 +1541,43 @@ def evict_directory(directory, pattern, limit, lock):
                 files.append((stat.st_mtime, path, stat.st_size))
             except OSError:
                 pass
-        if total <= limit:
+
+        _, _, free_bytes = get_disk_usage(directory)
+        min_free_target = MIN_FREE_DISK_BYTES + max(0, int(extra_needed))
+        need_free = (min_free_target - free_bytes) if free_bytes > 0 and free_bytes < min_free_target else 0
+
+        if total <= limit and need_free <= 0:
             return
+
         files.sort(key=lambda item: item[0])
+        freed = 0
         for _, path, size in files:
-            if total <= limit:
+            if total <= limit and freed >= need_free:
                 break
             try:
                 path.unlink()
                 total -= size
+                freed += size
             except OSError:
                 pass
 
 
-def evict_cache():
-    evict_directory(CACHE_DIR, "chunk_*.bin", MAX_CACHE_TOTAL, evict_lock)
+def evict_cache(extra_needed=0, force_limit=None):
+    limit = effective_video_limit() if force_limit is None else max(0, int(force_limit))
+    evict_directory(CACHE_DIR, "chunk_*.bin", limit, evict_lock, extra_needed=extra_needed)
+
+
+def evict_images(extra_needed=0, force_limit=None):
+    limit = effective_image_limit() if force_limit is None else max(0, int(force_limit))
+    evict_directory(IMAGE_CACHE_DIR, "*.img", limit, image_evict_lock, extra_needed=extra_needed)
 
 
 def clear_cache():
     ensure_storage()
     for directory, lock in ((CACHE_DIR, evict_lock), (IMAGE_CACHE_DIR, image_evict_lock)):
         with lock:
+            if not directory.exists():
+                continue
             for child in directory.iterdir():
                 try:
                     if child.is_dir():
@@ -1329,7 +1595,10 @@ def download_chunk(file_id, index, file_size):
         return None
     end = min(start + CHUNK_SIZE - 1, file_size - 1)
     expected = end - start + 1
-    path = chunk_path(file_id, index)
+    try:
+        path = chunk_path(file_id, index)
+    except OSError:
+        return False
 
     with get_chunk_lock(file_id, index):
         try:
@@ -1338,6 +1607,17 @@ def download_chunk(file_id, index, file_size):
                 return path
         except OSError:
             pass
+
+        # Ensure cache disk headroom BEFORE downloading 8 MiB chunk to disk.
+        evict_cache(extra_needed=expected)
+        _, _, free_now = get_disk_usage(CACHE_DIR)
+        if 0 < free_now < expected + 16 * 1024 * 1024:
+            evict_cache(extra_needed=expected, force_limit=0)
+            evict_images(force_limit=0)
+            _, _, free_now = get_disk_usage(CACHE_DIR)
+            if 0 < free_now < expected + 8 * 1024 * 1024:
+                # Disk still full of non-cache files -> signal direct-stream bypass instead of failing!
+                return False
 
         response = get_session().get(
             DRIVE_FILES_URL + file_id,
@@ -1369,6 +1649,10 @@ def download_chunk(file_id, index, file_size):
             os.replace(temp, path)
             evict_cache()
             return path
+        except OSError:
+            # ENOSPC / disk write failure: shrink cache and bypass disk cache gracefully!
+            evict_cache(force_limit=0)
+            return False
         finally:
             response.close()
             try:
@@ -1379,6 +1663,9 @@ def download_chunk(file_id, index, file_size):
 
 def prefetch(file_id, first_index, file_size):
     if file_size <= 0:
+        return
+    _, _, free_now = get_disk_usage(CACHE_DIR)
+    if 0 < free_now < MIN_FREE_DISK_BYTES + CHUNK_SIZE * 2:
         return
     last_index = (file_size - 1) // CHUNK_SIZE
     for offset in range(1, PREFETCH_CHUNKS + 1):
@@ -1391,26 +1678,56 @@ def prefetch(file_id, first_index, file_size):
             pass
 
 
+def iter_drive_direct(file_id, start, end):
+    """Fallback direct byte-range stream from Google Drive in memory when disk is full."""
+    if start > end:
+        return
+    response = get_session().get(
+        DRIVE_FILES_URL + file_id,
+        params={"alt": "media", "supportsAllDrives": "true", "acknowledgeAbuse": "true"},
+        headers=drive_headers({"Range": "bytes=%d-%d" % (start, end)}),
+        stream=True,
+        timeout=(10, 120),
+    )
+    try:
+        if response.status_code != 206:
+            raise HTTPException(status_code=502, detail="Google Drive direct range request failed")
+        for block in response.iter_content(chunk_size=512 * 1024):
+            if block:
+                yield block
+    finally:
+        response.close()
+
+
 def iter_range(file_id, start, end, file_size):
     if file_size <= 0 or start > end:
         return
     for index in range(start // CHUNK_SIZE, end // CHUNK_SIZE + 1):
+        chunk_start = index * CHUNK_SIZE
+        sub_start = max(start, chunk_start)
+        sub_end = min(end, chunk_start + CHUNK_SIZE - 1)
         path = download_chunk(file_id, index, file_size)
         if path is None:
             return
+        if path is False:
+            # Disk full / read-only fallback: stream directly from Google Drive without failing!
+            yield from iter_drive_direct(file_id, sub_start, sub_end)
+            continue
         touch_cache_file(path)
-        chunk_start = index * CHUNK_SIZE
-        offset = max(start, chunk_start) - chunk_start
-        limit = min(end, chunk_start + CHUNK_SIZE - 1) - chunk_start
-        with open(path, "rb") as source:
-            source.seek(offset)
-            remaining = limit - offset + 1
-            while remaining > 0:
-                block = source.read(min(1024 * 1024, remaining))
-                if not block:
-                    return
-                remaining -= len(block)
-                yield block
+        offset = sub_start - chunk_start
+        limit = sub_end - chunk_start
+        try:
+            with open(path, "rb") as source:
+                source.seek(offset)
+                remaining = limit - offset + 1
+                while remaining > 0:
+                    block = source.read(min(1024 * 1024, remaining))
+                    if not block:
+                        return
+                    remaining -= len(block)
+                    yield block
+        except OSError:
+            yield from iter_drive_direct(file_id, sub_start, sub_end)
 
 
 def parse_range(header, file_size):
@@ -1476,6 +1793,7 @@ def store_and_serve_image(path, data):
     media_type = sniff_image_type(data)
     if not media_type:
         raise HTTPException(status_code=502, detail="Remote file is not an image")
+    evict_images(extra_needed=len(data))
     temp = path.with_suffix(f".{threading.get_ident()}.tmp")
     try:
         temp.write_bytes(data)
@@ -1487,7 +1805,7 @@ def store_and_serve_image(path, data):
             temp.unlink(missing_ok=True)
         except OSError:
             pass
-    evict_directory(IMAGE_CACHE_DIR, "*.img", MAX_IMAGE_CACHE_TOTAL, image_evict_lock)
+    evict_images()
     return Response(content=data, media_type=media_type, headers=IMAGE_CACHE_HEADERS)
 
 
@@ -1545,17 +1863,27 @@ def download_drive_image(info, width):
 # App
 # ---------------------------------------------------------------------------
 
-def compute_asset_version():
+_asset_version_cache = ("", 0.0)
+
+
+def get_asset_version():
+    global _asset_version_cache
+    if not STATIC_DIR.exists():
+        return "1"
+    files = sorted(p for p in STATIC_DIR.glob("*") if p.is_file())
+    latest_mtime = max((p.stat().st_mtime for p in files), default=0.0)
+    if _asset_version_cache[0] and _asset_version_cache[1] == latest_mtime:
+        return _asset_version_cache[0]
     hasher = hashlib.sha256()
-    if STATIC_DIR.exists():
-        for path in sorted(STATIC_DIR.glob("*")):
-            if path.is_file():
-                hasher.update(path.name.encode("utf-8"))
-                hasher.update(path.read_bytes())
-    return hasher.hexdigest()[:10]
+    for path in files:
+        hasher.update(path.name.encode("utf-8"))
+        hasher.update(path.read_bytes())
+    ver = hasher.hexdigest()[:10]
+    _asset_version_cache = (ver, latest_mtime)
+    return ver
 
 
-ASSET_VERSION = compute_asset_version()
+ASSET_VERSION = get_asset_version()
 
 
 @asynccontextmanager
@@ -1575,7 +1903,7 @@ async def cache_control_middleware(request: Request, call_next):
     response = await call_next(request)
     path = request.url.path
     if path.startswith("/static/"):
-        if request.query_params.get("v") == ASSET_VERSION:
+        if request.query_params.get("v") == get_asset_version():
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         else:
             response.headers["Cache-Control"] = "no-cache, must-revalidate"
@@ -1645,6 +1973,61 @@ def is_valid_admin_token(request: Request):
     return bool(supplied) and hmac.compare_digest(supplied, CACHE_ADMIN_TOKEN)
 
 
+def require_write_permission(request: Request):
+    """If CACHE_ADMIN_TOKEN is configured, require X-Cache-Admin-Token; otherwise allow personal use."""
+    if not CACHE_ADMIN_TOKEN:
+        return
+    if not is_valid_admin_token(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Cần nhập Mã quản trị (CACHE_ADMIN_TOKEN) hợp lệ trong phần Cài đặt để thực hiện thao tác này.",
+        )
+
+
+def storage_summary():
+    ensure_storage()
+    disk_total, disk_used, disk_free = get_disk_usage()
+    video_bytes, cached_chunks = get_cache_stats()
+    image_bytes, cached_images = directory_stats(IMAGE_CACHE_DIR, "*.img")
+    cover_bytes, custom_covers = directory_stats(COVERS_DIR, "*.img")
+    sub_bytes, _ = directory_stats(SUBTITLE_CACHE_DIR, "*.vtt")
+    db_bytes = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(str(DB_FILE) + suffix)
+        try:
+            if p.exists():
+                db_bytes += p.stat().st_size
+        except OSError:
+            pass
+
+    _, _, cache_free = get_disk_usage(CACHE_DIR)
+    try:
+        cache_separated = CACHE_ROOT.resolve() != DATA_DIR.resolve()
+    except OSError:
+        cache_separated = CACHE_ROOT != DATA_DIR
+
+    mb = 1024 * 1024
+    return {
+        "disk_total_mb": round(disk_total / mb, 1),
+        "disk_used_mb": round(disk_used / mb, 1),
+        "disk_free_mb": round(disk_free / mb, 1),
+        "cache_disk_free_mb": round(cache_free / mb, 1),
+        "cache_separated": cache_separated,
+        "min_free_reserve_mb": round(MIN_FREE_DISK_BYTES / mb, 1),
+        "video_cache_mb": round((video_bytes + sub_bytes) / mb, 2),
+        "video_limit_mb": round(effective_video_limit() / mb, 1),
+        "cached_chunks": cached_chunks,
+        "image_cache_mb": round(image_bytes / mb, 2),
+        "image_limit_mb": round(effective_image_limit() / mb, 1),
+        "cached_images": cached_images,
+        "custom_covers_mb": round(cover_bytes / mb, 2),
+        "custom_covers": custom_covers,
+        "db_mb": round(db_bytes / mb, 2),
+        "admin_required": bool(CACHE_ADMIN_TOKEN),
+        "tmdb_enabled": tmdb_enabled(),
+    }
+
+
 def safe_json_for_html(data):
     raw = json.dumps(data, ensure_ascii=False)
     return raw.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
@@ -1658,7 +2041,7 @@ def render_template(template_name, replacements, status_code=200):
     content = (TEMPLATES_DIR / template_name).read_text(encoding="utf-8")
     replacements = {
         "__SITE_NAME__": safe_text(SITE_NAME),
-        "__ASSET_VERSION__": ASSET_VERSION,
+        "__ASSET_VERSION__": get_asset_version(),
         **replacements,
     }
     for placeholder, value in replacements.items():
@@ -1672,21 +2055,25 @@ def not_found_page(message):
 
 @app.get("/health")
 def health():
-    ensure_storage()
-    cache_bytes, cached_chunks = get_cache_stats()
-    image_bytes, cached_images = directory_stats(IMAGE_CACHE_DIR, "*.img")
+    stats = storage_summary()
     with meta_lock:
         meta_count = len(title_meta)
+        custom_count = len(custom_meta)
     base = {
         "chunk_size_mb": CHUNK_SIZE // 1024 // 1024,
-        "cache_used_mb": round(cache_bytes / 1024 / 1024, 2),
-        "cache_limit_gb": round(MAX_CACHE_TOTAL / 1024 / 1024 / 1024, 2),
-        "cached_chunks": cached_chunks,
-        "image_cache_mb": round(image_bytes / 1024 / 1024, 2),
-        "cached_images": cached_images,
+        "cache_used_mb": stats["video_cache_mb"],
+        "cache_limit_mb": stats["video_limit_mb"],
+        "cache_limit_gb": round(stats["video_limit_mb"] / 1024, 2),
+        "cached_chunks": stats["cached_chunks"],
+        "image_cache_mb": stats["image_cache_mb"],
+        "cached_images": stats["cached_images"],
+        "custom_covers_mb": stats["custom_covers_mb"],
+        "disk_total_mb": stats["disk_total_mb"],
+        "disk_free_mb": stats["disk_free_mb"],
         "credentials_configured": has_credentials_source(),
         "tmdb_enabled": tmdb_enabled(),
         "metadata_entries": meta_count,
+        "custom_metadata_entries": custom_count,
     }
     try:
         library = build_library()
@@ -1699,6 +2086,29 @@ def health():
         }
     except HTTPException as exc:
         return {"status": "degraded", "error": exc.detail, "movies": 0, "series": 0, "episodes": 0, **base}
+
+
+@app.get("/api/storage")
+def api_storage():
+    return storage_summary()
+
+
+@app.post("/api/cache/clear")
+def api_clear_cache(request: Request):
+    require_write_permission(request)
+    clear_cache()
+    return {"ok": True, "message": "Đã dọn sạch bộ nhớ đệm video và ảnh tạm", "storage": storage_summary()}
+
+
+@app.post("/api/settings/tmdb")
+def api_save_tmdb_key(payload: TmdbSettingPayload, request: Request):
+    require_write_permission(request)
+    ensure_storage()
+    cleaned = str(payload.api_key or "").strip()[:512]
+    save_app_setting("tmdb_api_key", cleaned)
+    if cleaned and library_cache is not None:
+        schedule_enrichment(force=True)
+    return {"ok": True, "tmdb_enabled": tmdb_enabled()}
 
 
 @app.get("/api/videos")
@@ -1824,9 +2234,8 @@ def save_progress(video_key: str, payload: ProgressPayload):
         completed = True
 
     updated_at = int(time.time())
-    connection = db_connect()
-    try:
-        connection.execute(
+    _run_db_write(
+        lambda conn: conn.execute(
             "INSERT INTO progress (viewer_id, video_key, position, duration, completed, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(viewer_id, video_key) DO UPDATE SET "
@@ -1834,9 +2243,7 @@ def save_progress(video_key: str, payload: ProgressPayload):
             "completed=excluded.completed, updated_at=excluded.updated_at",
             (viewer_id, key, position, duration, 1 if completed else 0, updated_at),
         )
-        connection.commit()
-    finally:
-        connection.close()
+    )
     return {"ok": True, "position": position, "duration": duration, "updated_at": updated_at, "completed": completed}
 
 
@@ -1847,13 +2254,283 @@ def delete_progress(video_key: str, viewer_id: str = ""):
     viewer_id = viewer_id.strip()[:128]
     if not viewer_id:
         raise HTTPException(status_code=400, detail="viewer_id is required")
-    connection = db_connect()
-    try:
-        connection.execute("DELETE FROM progress WHERE viewer_id=? AND video_key=?", (viewer_id, key))
-        connection.commit()
-    finally:
-        connection.close()
+    _run_db_write(
+        lambda conn: conn.execute("DELETE FROM progress WHERE viewer_id=? AND video_key=?", (viewer_id, key))
+    )
     return {"ok": True}
+
+
+def _strip_html_tags(raw_html):
+    text = re.sub(r"<[^>]+>", " ", str(raw_html or ""))
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def _decode_data_url_image(data_url):
+    raw = str(data_url or "").strip()
+    if not raw:
+        return None
+    if "," in raw and raw.startswith("data:"):
+        raw = raw.split(",", 1)[1]
+    try:
+        decoded = base64.b64decode(raw, validate=False)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Dữ liệu ảnh tải lên không hợp lệ") from exc
+    if len(decoded) > MAX_CUSTOM_COVER_BYTES:
+        raise HTTPException(status_code=413, detail="Ảnh bìa sau nén vẫn vượt quá 1 MB, hãy chọn ảnh nhẹ hơn")
+    if not sniff_image_type(decoded):
+        raise HTTPException(status_code=400, detail="Tệp tải lên không phải định dạng ảnh hợp lệ (JPEG/PNG/WebP)")
+    return decoded
+
+
+def _save_cover_bytes(title_key, slot, img_bytes):
+    ensure_storage()
+    COVERS_DIR.mkdir(parents=True, exist_ok=True)
+    evict_cache(extra_needed=len(img_bytes))
+    fname = f"{title_key}_{slot}.img"
+    target = COVERS_DIR / fname
+    temp = target.with_suffix(f".{threading.get_ident()}.tmp")
+    try:
+        temp.write_bytes(img_bytes)
+        os.replace(temp, target)
+    except OSError as exc:
+        evict_cache(force_limit=0)
+        evict_images(force_limit=0)
+        try:
+            temp.write_bytes(img_bytes)
+            os.replace(temp, target)
+        except OSError:
+            raise HTTPException(status_code=507, detail="Ổ đĩa Railway đã hết chỗ trống, hãy bấm Dọn bộ nhớ đệm trong Cài đặt") from exc
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return fname
+
+
+@app.get("/img/cover/{filename}")
+def serve_custom_cover(filename: str):
+    ensure_storage()
+    if not re.fullmatch(r"[0-9a-f]{24}_(?:poster|backdrop)\.img", filename):
+        raise HTTPException(status_code=404, detail="Cover not found")
+    path = COVERS_DIR / filename
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Cover not found")
+    served = serve_cached_image(path)
+    if not served:
+        raise HTTPException(status_code=404, detail="Cover not found")
+    return served
+
+
+@app.post("/api/title/{title_key}/meta")
+def update_title_custom_meta(title_key: str, payload: CustomMetaPayload, request: Request):
+    require_write_permission(request)
+    ensure_storage()
+    key = title_key.strip().lower()
+    library = build_library()
+    entry = library["titles_by_key"].get(key)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phim này trong thư viện")
+
+    with meta_lock:
+        record = dict(custom_meta.get(key) or {})
+
+    for text_field, max_len in (("title", 240), ("alt_title", 240), ("tagline", 400), ("overview", 5000)):
+        val = str(getattr(payload, text_field) or "").strip()
+        if val:
+            record[text_field] = val[:max_len]
+        else:
+            record.pop(text_field, None)
+
+    if payload.year is not None and 1888 <= int(payload.year) <= 2100:
+        record["year"] = int(payload.year)
+    else:
+        record.pop("year", None)
+
+    if payload.rating is not None and math.isfinite(payload.rating) and 0 <= float(payload.rating) <= 10:
+        record["rating"] = round(float(payload.rating), 1)
+    else:
+        record.pop("rating", None)
+
+    raw_genres = payload.genres
+    if isinstance(raw_genres, str):
+        genre_list = [g.strip()[:40] for g in raw_genres.split(",") if g.strip()]
+    elif isinstance(raw_genres, list):
+        genre_list = [str(g).strip()[:40] for g in raw_genres if str(g).strip()]
+    else:
+        genre_list = []
+    if genre_list:
+        record["genres"] = genre_list[:10]
+    else:
+        record.pop("genres", None)
+
+    for intro_field in ("intro_start", "intro_end"):
+        val = getattr(payload, intro_field)
+        if val is not None and math.isfinite(val) and float(val) >= 0:
+            record[intro_field] = round(float(val), 1)
+        else:
+            record.pop(intro_field, None)
+
+    # Poster cover handling (uploaded compressed data OR external HTTPS URL — URL uses 0 disk bytes!)
+    if payload.clear_poster:
+        old_file = record.pop("poster_file", None)
+        record.pop("poster_url", None)
+        if old_file:
+            (COVERS_DIR / old_file).unlink(missing_ok=True)
+    elif payload.poster_data:
+        img_bytes = _decode_data_url_image(payload.poster_data)
+        record["poster_file"] = _save_cover_bytes(key, "poster", img_bytes)
+        record.pop("poster_url", None)
+    else:
+        p_url = str(payload.poster_url or "").strip()[:1000]
+        if p_url.startswith(("https://", "http://", "/img/")):
+            old_file = record.pop("poster_file", None)
+            if old_file:
+                (COVERS_DIR / old_file).unlink(missing_ok=True)
+            record["poster_url"] = p_url
+        elif not p_url and "poster_url" in record:
+            record.pop("poster_url", None)
+
+    # Backdrop handling
+    if payload.clear_backdrop:
+        old_file = record.pop("backdrop_file", None)
+        record.pop("backdrop_url", None)
+        if old_file:
+            (COVERS_DIR / old_file).unlink(missing_ok=True)
+    elif payload.backdrop_data:
+        img_bytes = _decode_data_url_image(payload.backdrop_data)
+        record["backdrop_file"] = _save_cover_bytes(key, "backdrop", img_bytes)
+        record.pop("backdrop_url", None)
+    else:
+        b_url = str(payload.backdrop_url or "").strip()[:1000]
+        if b_url.startswith(("https://", "http://", "/img/")):
+            old_file = record.pop("backdrop_file", None)
+            if old_file:
+                (COVERS_DIR / old_file).unlink(missing_ok=True)
+            record["backdrop_url"] = b_url
+        elif not b_url and "backdrop_url" in record:
+            record.pop("backdrop_url", None)
+
+    meaningful_keys = {k for k in record.keys() if k != "updated_at"}
+    if meaningful_keys:
+        save_custom_meta_db(key, record)
+    else:
+        delete_custom_meta_db(key)
+
+    return {"ok": True, "title": public_title(entry)}
+
+
+@app.delete("/api/title/{title_key}/meta")
+def reset_title_custom_meta(title_key: str, request: Request):
+    require_write_permission(request)
+    ensure_storage()
+    key = title_key.strip().lower()
+    library = build_library()
+    entry = library["titles_by_key"].get(key)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phim này trong thư viện")
+    delete_custom_meta_db(key)
+    return {"ok": True, "title": public_title(entry)}
+
+
+@app.get("/api/meta/search")
+def search_external_metadata(q: str = "", kind: str = "movie"):
+    query = str(q or "").strip()[:160]
+    if not query:
+        return {"results": []}
+
+    results = []
+    session = get_session()
+
+    # 1. TMDB (Vietnamese metadata + posters + backdrops) when key is available
+    if tmdb_enabled():
+        try:
+            ttype = "tv" if kind == "series" else "movie"
+            raw_list = tmdb_get(f"/search/{ttype}", {"query": query, "language": TMDB_LANGUAGE, "include_adult": "false"}).get("results") or []
+            for item in raw_list[:6]:
+                date = item.get("first_air_date") if ttype == "tv" else item.get("release_date")
+                year = int(date[:4]) if date and date[:4].isdigit() else None
+                p_path = item.get("poster_path")
+                b_path = item.get("backdrop_path")
+                vote = item.get("vote_average")
+                results.append({
+                    "source": "TMDB",
+                    "title": (item.get("name") if ttype == "tv" else item.get("title")) or "",
+                    "alt_title": (item.get("original_name") if ttype == "tv" else item.get("original_title")) or "",
+                    "year": year,
+                    "rating": round(float(vote), 1) if vote else None,
+                    "genres": [],
+                    "overview": item.get("overview") or "",
+                    "poster_url": tmdb_img_url(p_path, "w500") if p_path else "",
+                    "backdrop_url": tmdb_img_url(b_path, "w1280") if b_path else "",
+                })
+        except Exception:
+            pass
+
+    # 2. TVMaze (Zero API key needed — great for TV series & anime!)
+    if kind == "series" or len(results) < 4:
+        try:
+            resp = session.get("https://api.tvmaze.com/search/shows", params={"q": query}, timeout=(4, 10))
+            if resp.status_code == 200:
+                for row in (resp.json() or [])[:5]:
+                    show = row.get("show") or {}
+                    img = show.get("image") or {}
+                    prem = show.get("premiered") or ""
+                    rate = (show.get("rating") or {}).get("average")
+                    poster_https = str(img.get("original") or img.get("medium") or "").replace("http://", "https://")
+                    if not show.get("name"):
+                        continue
+                    results.append({
+                        "source": "TVMaze",
+                        "title": show.get("name") or "",
+                        "alt_title": "",
+                        "year": int(prem[:4]) if prem[:4].isdigit() else None,
+                        "rating": round(float(rate), 1) if rate else None,
+                        "genres": [str(g) for g in (show.get("genres") or [])[:5]],
+                        "overview": _strip_html_tags(show.get("summary") or ""),
+                        "poster_url": poster_https,
+                        "backdrop_url": "",
+                    })
+            resp.close()
+        except Exception:
+            pass
+
+    # 3. Apple iTunes Search API (Zero API key needed — official high-res movie covers & synopses!)
+    if kind != "series" or len(results) < 4:
+        for country in ("VN", "US"):
+            if len(results) >= 10:
+                break
+            try:
+                resp = session.get(
+                    "https://itunes.apple.com/search",
+                    params={"term": query, "media": "movie", "entity": "movie", "country": country, "limit": 5},
+                    timeout=(4, 10),
+                )
+                if resp.status_code == 200:
+                    for item in (resp.json() or {}).get("results") or []:
+                        art = str(item.get("artworkUrl100") or "")
+                        hi_poster = re.sub(r"/\d+x\d+bb\.", "/600x900bb.", art) if art else ""
+                        rel = str(item.get("releaseDate") or "")
+                        genre = item.get("primaryGenreName")
+                        t_name = item.get("trackName") or ""
+                        if not t_name or any(r["poster_url"] == hi_poster and hi_poster for r in results):
+                            continue
+                        results.append({
+                            "source": f"iTunes ({country})",
+                            "title": t_name,
+                            "alt_title": "",
+                            "year": int(rel[:4]) if rel[:4].isdigit() else None,
+                            "rating": None,
+                            "genres": [genre] if genre else [],
+                            "overview": str(item.get("longDescription") or item.get("shortDescription") or "").strip(),
+                            "poster_url": hi_poster,
+                            "backdrop_url": "",
+                        })
+                resp.close()
+            except Exception:
+                pass
+
+    return {"results": results[:10]}
 
 
 @app.get("/api/subtitle/{sub_key}.vtt")

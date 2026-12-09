@@ -15,6 +15,7 @@
         introPrefix: "rn_intro_",
         volume: "rn_volume",
         sort: "rn_catalog_sort",
+        adminToken: "rn_admin_token",
     };
 
     /* Storage ------------------------------------------------------------ */
@@ -201,6 +202,8 @@
         moon: { d: ["M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"] },
         clock: { d: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7v5l3 2"] },
         share: { d: ["M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7", "M16 6l-4-4-4 4", "M12 2v13"] },
+        edit: { d: ["M12 20h9", "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"] },
+        image: { d: ["M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z", "M8.5 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z", "m20 15-5-5L5 21"] },
         enter: { d: ["M20 5v7a3 3 0 0 1-3 3H5", "m9 11-4 4 4 4"] },
         updown: { d: ["m7 9 5-5 5 5", "m7 15 5 5 5-5"] },
     };
@@ -556,10 +559,10 @@
         return false;
     }
 
-    function dialog(titleText, bodyChildren) {
+    function dialog(titleText, bodyChildren, extraClass) {
         const closeBtn = el("button", { class: "icon-btn", type: "button", "aria-label": "Đóng" }, icon("x"));
         const overlay = el("div", { class: "overlay is-center" }, el("div", {
-            class: "dialog", role: "dialog", "aria-modal": "true", "aria-label": titleText,
+            class: "dialog" + (extraClass ? " " + extraClass : ""), role: "dialog", "aria-modal": "true", "aria-label": titleText,
         }, [
             el("div", { class: "dialog-head" }, [el("h2", { class: "dialog-title", text: titleText }), closeBtn]),
             el("div", { class: "dialog-body" }, bodyChildren),
@@ -568,6 +571,13 @@
         openOverlay(overlay);
         closeBtn.focus();
         return overlay;
+    }
+
+    function adminHeaders(extra) {
+        const headers = Object.assign({}, extra || {});
+        const tok = store.get(KEYS.adminToken, "").trim();
+        if (tok) headers["X-Cache-Admin-Token"] = tok;
+        return headers;
     }
 
     /* Shortcuts ------------------------------------------------------------ */
@@ -602,6 +612,102 @@
     }
 
     function openSettings() {
+        const storageBox = el("div", { class: "storage-meter" }, [
+            el("div", { class: "storage-row" }, [
+                el("span", { text: "Đang kiểm tra dung lượng ổ đĩa..." }),
+            ]),
+        ]);
+        const adminWrap = el("div", { hidden: true });
+        const adminInput = el("input", {
+            class: "field",
+            type: "password",
+            value: store.get(KEYS.adminToken, ""),
+            placeholder: "Nhập CACHE_ADMIN_TOKEN (nếu máy chủ bật khóa)",
+            "aria-label": "Mã quản trị",
+        });
+        const saveAdminBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button", text: "Lưu mã" });
+        saveAdminBtn.addEventListener("click", function () {
+            store.set(KEYS.adminToken, adminInput.value.trim());
+            toast("Đã lưu mã quản trị trên trình duyệt này");
+        });
+        adminWrap.appendChild(el("div", { class: "field-row" }, [adminInput, saveAdminBtn]));
+
+        const purgeCacheBtn = el("button", { class: "btn btn-primary btn-sm", type: "button" }, [
+            icon("trash"),
+            "Dọn bộ nhớ đệm video & ảnh tạm",
+        ]);
+
+        function renderStorageInfo(st) {
+            clear(storageBox);
+            if (!st) {
+                storageBox.appendChild(el("p", { text: "Không đọc được thông tin ổ đĩa." }));
+                return;
+            }
+            const total = Number(st.disk_total_mb || 0);
+            const used = Number(st.disk_used_mb || 0);
+            const free = Number(st.disk_free_mb || 0);
+            const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+
+            storageBox.appendChild(el("div", { class: "storage-row" }, [
+                el("strong", { text: total > 0 ? "Đã dùng " + used + " MB / " + total + " MB" : "Bộ nhớ đệm" }),
+                el("span", { text: total > 0 ? "Còn trống " + free + " MB" : "" }),
+            ]));
+            if (total > 0) {
+                storageBox.appendChild(el("div", { class: "bar" + (pct > 85 ? " is-warn" : ""), style: "margin:8px 0" }, [
+                    el("i", { style: "width:" + pct + "%" }),
+                ]));
+            }
+            storageBox.appendChild(el("div", { class: "storage-breakdown" }, [
+                (st.cache_separated ? "Đệm video (ổ tạm): " : "Đệm video: ") + st.video_cache_mb + " / " + st.video_limit_mb + " MB (" + st.cached_chunks + " mảnh) · ",
+                "Ảnh tạm: " + st.image_cache_mb + " MB · ",
+                "Bìa tùy chỉnh & CSDL (Volume): " + (Number(st.custom_covers_mb || 0) + Number(st.db_mb || 0)).toFixed(2) + " MB",
+            ]));
+            adminWrap.hidden = !st.admin_required;
+        }
+
+        fetch("/api/storage")
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(renderStorageInfo)
+            .catch(function () { renderStorageInfo(null); });
+
+        purgeCacheBtn.addEventListener("click", async function () {
+            purgeCacheBtn.disabled = true;
+            try {
+                if (adminInput.value.trim()) store.set(KEYS.adminToken, adminInput.value.trim());
+                const res = await fetch("/api/cache/clear", { method: "POST", headers: adminHeaders() });
+                const data = await res.json();
+                if (!res.ok) throw new Error((data && data.detail) || "Không thể dọn bộ nhớ đệm");
+                renderStorageInfo(data.storage);
+                toast("Đã giải phóng bộ nhớ đệm (giữ nguyên lịch sử & bìa phim)");
+            } catch (err) {
+                toast(err.message || "Lỗi khi dọn bộ nhớ đệm");
+            } finally {
+                purgeCacheBtn.disabled = false;
+            }
+        });
+
+        const tmdbInput = el("input", {
+            class: "field",
+            placeholder: "Dán TMDB API Key (tùy chọn, tự lấy bìa tiếng Việt)",
+            "aria-label": "TMDB API Key",
+        });
+        const tmdbBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button", text: "Lưu TMDB" });
+        tmdbBtn.addEventListener("click", async function () {
+            if (adminInput.value.trim()) store.set(KEYS.adminToken, adminInput.value.trim());
+            try {
+                const res = await fetch("/api/settings/tmdb", {
+                    method: "POST",
+                    headers: adminHeaders({ "Content-Type": "application/json" }),
+                    body: JSON.stringify({ api_key: tmdbInput.value.trim() }),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error((data && data.detail) || "Không lưu được TMDB key");
+                toast(data.tmdb_enabled ? "Đã bật tự động lấy bìa TMDB!" : "Đã xóa TMDB key");
+            } catch (err) {
+                toast(err.message || "Lỗi lưu TMDB key");
+            }
+        });
+
         const codeField = el("input", { class: "field", readonly: true, value: viewerId(), "aria-label": "Mã đồng bộ của thiết bị này" });
         const copyBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button" }, [icon("copy"), "Sao chép"]);
         copyBtn.addEventListener("click", async function () {
@@ -619,7 +725,7 @@
             toast("Đã liên kết. Đang tải lại lịch sử xem...");
             setTimeout(function () { window.location.reload(); }, 700);
         });
-        const clearBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button" }, [icon("trash"), "Xóa lịch sử trên thiết bị này"]);
+        const clearBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button" }, [icon("trash"), "Xóa lịch sử trên trình duyệt này"]);
         clearBtn.addEventListener("click", function () {
             const toRemove = [];
             try {
@@ -632,10 +738,22 @@
             toast("Đã xóa " + toRemove.length + " mục lịch sử cục bộ");
         });
 
-        dialog("Cài đặt", [
+        dialog("Cài đặt & Lưu trữ", [
+            el("section", { class: "dialog-section" }, [
+                el("h3", { text: "Dung lượng ổ đĩa máy chủ (Railway Volume)" }),
+                el("p", { text: "Tự động giới hạn bộ nhớ đệm dưới 500 MB và luôn chừa vùng trống an toàn. Dọn đệm chỉ xóa mảnh video tạm, giữ nguyên lịch sử xem và bìa phim." }),
+                storageBox,
+                adminWrap,
+                el("div", { class: "field-row" }, [purgeCacheBtn]),
+            ]),
+            el("section", { class: "dialog-section" }, [
+                el("h3", { text: "Nguồn bìa phim & mô tả tự động" }),
+                el("p", { text: "Bạn có thể sửa bìa từng phim trực tiếp (tìm tự động không cần key), hoặc dán TMDB API Key tại đây để tự động tải bìa và tóm tắt tiếng Việt cho cả kho phim." }),
+                el("div", { class: "field-row" }, [tmdbInput, tmdbBtn]),
+            ]),
             el("section", { class: "dialog-section" }, [
                 el("h3", { text: "Đồng bộ giữa các thiết bị" }),
-                el("p", { text: "Lịch sử xem được lưu trên máy chủ theo mã này. Dán cùng một mã trên điện thoại, máy tính bảng hay TV để xem tiếp liền mạch." }),
+                el("p", { text: "Dán cùng một mã trên điện thoại, máy tính bảng hay TV để xem tiếp liền mạch." }),
                 el("div", { class: "field-row" }, [codeField, copyBtn]),
                 el("div", { class: "field-row" }, [pasteField, applyBtn]),
             ]),
@@ -643,12 +761,382 @@
                 el("h3", { text: "Phát lại" }),
                 switchRow("Tự chuyển sang tập tiếp theo", "Đếm ngược 8 giây khi hết tập", KEYS.autonext, true),
                 switchRow("Tự bỏ qua đoạn mở đầu", "Chỉ áp dụng cho phim đã đặt mốc intro", KEYS.autoskip, false),
-            ]),
-            el("section", { class: "dialog-section" }, [
-                el("h3", { text: "Dữ liệu trên thiết bị" }),
                 el("div", { class: "field-row" }, clearBtn),
             ]),
         ]);
+    }
+
+    /* Cover & Description Editor ------------------------------------------- */
+    function compressImageFile(file, maxW, maxH, quality) {
+        return new Promise(function (resolve, reject) {
+            const reader = new FileReader();
+            reader.onerror = function () { reject(new Error("Không đọc được tệp ảnh")); };
+            reader.onload = function () {
+                const img = new Image();
+                img.onerror = function () { reject(new Error("Định dạng ảnh không hỗ trợ")); };
+                img.onload = function () {
+                    let w = img.naturalWidth || img.width;
+                    let h = img.naturalHeight || img.height;
+                    const scale = Math.min(1, maxW / Math.max(1, w), maxH / Math.max(1, h));
+                    w = Math.max(1, Math.round(w * scale));
+                    h = Math.max(1, Math.round(h * scale));
+                    const canvas = document.createElement("canvas");
+                    canvas.width = w;
+                    canvas.height = h;
+                    const ctx = canvas.getContext("2d");
+                    ctx.drawImage(img, 0, 0, w, h);
+                    let dataUrl = canvas.toDataURL("image/webp", quality);
+                    if (!dataUrl || dataUrl.indexOf("data:image/webp") !== 0) {
+                        dataUrl = canvas.toDataURL("image/jpeg", quality);
+                    }
+                    const approxBytes = Math.round(((dataUrl.length - dataUrl.indexOf(",") - 1) * 3) / 4);
+                    resolve({ dataUrl: dataUrl, bytes: approxBytes, width: w, height: h });
+                };
+                img.src = reader.result;
+            };
+            reader.readAsDataURL(file);
+        });
+    }
+
+    const QUICK_GENRES = ["Hành động", "Tình cảm", "Hoạt hình", "Hài", "Kinh dị", "Tâm lý", "Viễn tưởng", "Hình sự", "Cổ trang", "Gia đình"];
+
+    function openMetaEditor(titleObj, onSaved) {
+        if (!titleObj || !titleObj.key) return;
+
+        let posterData = "";
+        let backdropData = "";
+        let clearPoster = false;
+        let clearBackdrop = false;
+
+        // 1. Quick Auto-Search Bar
+        const searchField = el("input", {
+            class: "field",
+            type: "search",
+            value: titleObj.title || "",
+            placeholder: "Nhập tên phim tiếng Anh hoặc tiếng Việt để tìm bìa...",
+        });
+        const searchBtn = el("button", { class: "btn btn-primary btn-sm", type: "button" }, [
+            icon("search"),
+            "Tìm gợi ý tự động",
+        ]);
+        const searchResultsBox = el("div", { class: "meta-search-results", hidden: true });
+
+        // 2. Poster Preview & Upload/Paste/URL
+        const previewFrame = el("div", { class: "meta-poster-preview" });
+        const posterNote = el("div", { class: "meta-poster-note", text: "Kéo thả ảnh, dán Ctrl+V hoặc chọn tệp (tự nén ~50 KB)" });
+        const posterFileInput = el("input", { type: "file", accept: "image/*", hidden: true });
+        const pickPosterBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button" }, [icon("image"), "Chọn ảnh bìa"]);
+        const removePosterBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button", text: "Xóa bìa" });
+
+        const posterUrlInput = el("input", {
+            class: "field",
+            value: titleObj.custom_poster_url || "",
+            placeholder: "Hoặc dán link ảnh bìa https://... (0 KB ổ đĩa)",
+        });
+
+        const backdropFileInput = el("input", { type: "file", accept: "image/*", hidden: true });
+        const pickBackdropBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button", text: "Ảnh nền 16:9" });
+        const backdropUrlInput = el("input", {
+            class: "field",
+            value: titleObj.custom_backdrop_url || "",
+            placeholder: "Link ảnh nền ngang https://... (tùy chọn)",
+        });
+
+        // 3. Text Metadata Fields
+        const titleInput = el("input", { class: "field", value: titleObj.title || "", placeholder: "Tên phim hiển thị" });
+        const altInput = el("input", { class: "field", value: titleObj.alt_title || "", placeholder: "Tên gốc / tên tiếng Anh (tùy chọn)" });
+        const yearInput = el("input", { class: "field", type: "number", min: "1900", max: "2100", value: titleObj.year || "", placeholder: "Năm (VD: 2024)" });
+        const ratingInput = el("input", { class: "field", type: "number", step: "0.1", min: "0", max: "10", value: titleObj.rating || "", placeholder: "Điểm (0 - 10)" });
+        const genresInput = el("input", { class: "field", value: (titleObj.genres || []).join(", "), placeholder: "Thể loại, cách nhau bởi dấu phẩy" });
+        const overviewInput = el("textarea", {
+            class: "field meta-textarea",
+            rows: "4",
+            placeholder: "Nhập mô tả / tóm tắt nội dung phim...",
+        });
+        overviewInput.value = titleObj.overview || "";
+
+        const introStartInput = el("input", { class: "field", type: "number", min: "0", step: "1", value: titleObj.intro_start != null ? titleObj.intro_start : "", placeholder: "Intro bắt đầu (giây)" });
+        const introEndInput = el("input", { class: "field", type: "number", min: "0", step: "1", value: titleObj.intro_end != null ? titleObj.intro_end : "", placeholder: "Intro kết thúc (giây)" });
+
+        function refreshPosterPreview() {
+            clear(previewFrame);
+            const activeSrc = posterData || posterUrlInput.value.trim() || (!clearPoster ? titleObj.poster : "");
+            previewFrame.appendChild(art(activeSrc, titleInput.value.trim() || titleObj.title));
+        }
+        refreshPosterPreview();
+
+        async function handlePosterFile(file) {
+            if (!file) return;
+            try {
+                const res = await compressImageFile(file, 600, 900, 0.84);
+                posterData = res.dataUrl;
+                clearPoster = false;
+                posterUrlInput.value = "";
+                posterNote.textContent = "Đã nén bìa gọn nhẹ: " + formatBytes(res.bytes) + " (" + res.width + "×" + res.height + ")";
+                refreshPosterPreview();
+            } catch (err) {
+                toast(err.message || "Không xử lý được ảnh bìa");
+            }
+        }
+
+        pickPosterBtn.addEventListener("click", function () { posterFileInput.click(); });
+        posterFileInput.addEventListener("change", function () {
+            handlePosterFile(posterFileInput.files && posterFileInput.files[0]);
+            posterFileInput.value = "";
+        });
+        removePosterBtn.addEventListener("click", function () {
+            posterData = "";
+            posterUrlInput.value = "";
+            clearPoster = true;
+            posterNote.textContent = "Đã chọn xóa ảnh bìa tùy chỉnh";
+            refreshPosterPreview();
+        });
+        posterUrlInput.addEventListener("input", function () {
+            if (posterUrlInput.value.trim()) {
+                posterData = "";
+                clearPoster = false;
+            }
+            refreshPosterPreview();
+        });
+        titleInput.addEventListener("input", function () {
+            if (!posterData && !posterUrlInput.value.trim() && (clearPoster || !titleObj.poster)) {
+                refreshPosterPreview();
+            }
+        });
+
+        previewFrame.addEventListener("dragover", function (e) {
+            e.preventDefault();
+            previewFrame.classList.add("is-drop");
+        });
+        previewFrame.addEventListener("dragleave", function () {
+            previewFrame.classList.remove("is-drop");
+        });
+        previewFrame.addEventListener("drop", function (e) {
+            e.preventDefault();
+            previewFrame.classList.remove("is-drop");
+            const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+            if (file && file.type.indexOf("image/") === 0) handlePosterFile(file);
+        });
+
+        pickBackdropBtn.addEventListener("click", function () { backdropFileInput.click(); });
+        backdropFileInput.addEventListener("change", async function () {
+            const file = backdropFileInput.files && backdropFileInput.files[0];
+            backdropFileInput.value = "";
+            if (!file) return;
+            try {
+                const res = await compressImageFile(file, 1280, 720, 0.82);
+                backdropData = res.dataUrl;
+                clearBackdrop = false;
+                backdropUrlInput.value = "";
+                toast("Đã nén ảnh nền: " + formatBytes(res.bytes));
+            } catch (err) {
+                toast(err.message || "Không xử lý được ảnh nền");
+            }
+        });
+
+        // Quick Genre Chips
+        const genreChipsRow = el("div", { class: "meta-genre-chips" }, QUICK_GENRES.map(function (g) {
+            return el("button", {
+                class: "chip-btn",
+                type: "button",
+                text: "+ " + g,
+                onclick: function () {
+                    const cur = genresInput.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+                    if (cur.indexOf(g) === -1) cur.push(g);
+                    genresInput.value = cur.join(", ");
+                },
+            });
+        }));
+
+        // Online Search Handler
+        async function runOnlineSearch() {
+            const q = searchField.value.trim();
+            if (!q) return;
+            searchBtn.disabled = true;
+            searchResultsBox.hidden = false;
+            clear(searchResultsBox);
+            searchResultsBox.appendChild(el("div", { class: "palette-empty", text: "Đang tìm bìa và mô tả..." }));
+            try {
+                const res = await fetch("/api/meta/search?q=" + encodeURIComponent(q) + "&kind=" + encodeURIComponent(titleObj.kind || "movie"));
+                const data = await res.json();
+                const list = (data && data.results) || [];
+                clear(searchResultsBox);
+                if (!list.length) {
+                    searchResultsBox.appendChild(el("div", { class: "palette-empty", text: "Không tìm thấy kết quả tự động. Bạn vẫn có thể tải ảnh hoặc dán link trực tiếp bên dưới." }));
+                    return;
+                }
+                list.forEach(function (item) {
+                    const row = el("button", {
+                        class: "meta-result-item",
+                        type: "button",
+                        onclick: function () {
+                            if (item.title) titleInput.value = item.title;
+                            if (item.alt_title) altInput.value = item.alt_title;
+                            if (item.year) yearInput.value = String(item.year);
+                            if (item.rating) ratingInput.value = String(item.rating);
+                            if (item.genres && item.genres.length) genresInput.value = item.genres.join(", ");
+                            if (item.overview) overviewInput.value = item.overview;
+                            if (item.poster_url) {
+                                posterData = "";
+                                clearPoster = false;
+                                posterUrlInput.value = item.poster_url;
+                                posterNote.textContent = "Dùng link ảnh trực tuyến (0 KB ổ đĩa)";
+                            }
+                            if (item.backdrop_url) {
+                                backdropData = "";
+                                clearBackdrop = false;
+                                backdropUrlInput.value = item.backdrop_url;
+                            }
+                            refreshPosterPreview();
+                            searchResultsBox.hidden = true;
+                            toast("Đã điền thông tin từ " + item.source + " — bấm Lưu để hoàn tất");
+                        },
+                    }, [
+                        el("div", { class: "palette-thumb" }, art(item.poster_url, item.title)),
+                        el("div", { class: "palette-text" }, [
+                            el("div", { class: "palette-name", text: item.title + (item.year ? " (" + item.year + ")" : "") }),
+                            el("div", { class: "palette-sub", text: [item.source, (item.genres || []).join(", "), item.overview].filter(Boolean).join(" · ") }),
+                        ]),
+                    ]);
+                    searchResultsBox.appendChild(row);
+                });
+            } catch (_err) {
+                clear(searchResultsBox);
+                searchResultsBox.appendChild(el("div", { class: "palette-empty", text: "Lỗi kết nối khi tìm kiếm tự động." }));
+            } finally {
+                searchBtn.disabled = false;
+            }
+        }
+
+        searchBtn.addEventListener("click", runOnlineSearch);
+        searchField.addEventListener("keydown", function (e) {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                runOnlineSearch();
+            }
+        });
+
+        // Save & Reset Actions
+        const saveMetaBtn = el("button", { class: "btn btn-primary", type: "button", text: "Lưu bìa & mô tả" });
+        const resetMetaBtn = el("button", {
+            class: "btn btn-ghost",
+            type: "button",
+            text: "Khôi phục mặc định",
+            hidden: !titleObj.has_custom_meta,
+        });
+
+        let modalOverlay = null;
+
+        saveMetaBtn.addEventListener("click", async function () {
+            saveMetaBtn.disabled = true;
+            try {
+                const yearVal = parseInt(yearInput.value, 10);
+                const rateVal = parseFloat(ratingInput.value);
+                const iStart = parseFloat(introStartInput.value);
+                const iEnd = parseFloat(introEndInput.value);
+                const body = {
+                    title: titleInput.value.trim(),
+                    alt_title: altInput.value.trim(),
+                    year: Number.isFinite(yearVal) ? yearVal : null,
+                    rating: Number.isFinite(rateVal) ? rateVal : null,
+                    genres: genresInput.value.trim(),
+                    overview: overviewInput.value.trim(),
+                    poster_url: posterUrlInput.value.trim(),
+                    backdrop_url: backdropUrlInput.value.trim(),
+                    poster_data: posterData,
+                    backdrop_data: backdropData,
+                    clear_poster: clearPoster,
+                    clear_backdrop: clearBackdrop,
+                    intro_start: Number.isFinite(iStart) ? iStart : null,
+                    intro_end: Number.isFinite(iEnd) ? iEnd : null,
+                };
+                const res = await fetch("/api/title/" + encodeURIComponent(titleObj.key) + "/meta", {
+                    method: "POST",
+                    headers: adminHeaders({ "Content-Type": "application/json" }),
+                    body: JSON.stringify(body),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error((data && data.detail) || "Không thể lưu thông tin");
+                toast("Đã cập nhật bìa & mô tả phim");
+                if (modalOverlay) closeOverlay(modalOverlay);
+                if (typeof onSaved === "function" && data.title) onSaved(data.title);
+            } catch (err) {
+                toast(err.message || "Lỗi khi lưu thông tin phim");
+            } finally {
+                saveMetaBtn.disabled = false;
+            }
+        });
+
+        resetMetaBtn.addEventListener("click", async function () {
+            resetMetaBtn.disabled = true;
+            try {
+                const res = await fetch("/api/title/" + encodeURIComponent(titleObj.key) + "/meta", {
+                    method: "DELETE",
+                    headers: adminHeaders(),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error((data && data.detail) || "Không thể khôi phục");
+                toast("Đã khôi phục thông tin gốc");
+                if (modalOverlay) closeOverlay(modalOverlay);
+                if (typeof onSaved === "function" && data.title) onSaved(data.title);
+            } catch (err) {
+                toast(err.message || "Lỗi khi khôi phục");
+            } finally {
+                resetMetaBtn.disabled = false;
+            }
+        });
+
+        modalOverlay = dialog("Chỉnh sửa bìa & mô tả phim", [
+            el("div", { class: "dialog-section" }, [
+                el("div", { class: "field-row", style: "margin-top:0" }, [searchField, searchBtn]),
+                searchResultsBox,
+            ]),
+            el("div", { class: "meta-editor-grid" }, [
+                el("div", { class: "meta-editor-left" }, [
+                    previewFrame,
+                    posterNote,
+                    posterFileInput,
+                    backdropFileInput,
+                    el("div", { class: "field-row" }, [pickPosterBtn, removePosterBtn]),
+                    posterUrlInput,
+                    el("div", { class: "field-row" }, [backdropUrlInput, pickBackdropBtn]),
+                ]),
+                el("div", { class: "meta-editor-right" }, [
+                    el("label", { class: "meta-label" }, ["Tên phim hiển thị", titleInput]),
+                    el("label", { class: "meta-label" }, ["Tên phụ / Tên gốc", altInput]),
+                    el("div", { class: "meta-two-col" }, [
+                        el("label", { class: "meta-label" }, ["Năm phát hành", yearInput]),
+                        el("label", { class: "meta-label" }, ["Điểm đánh giá", ratingInput]),
+                    ]),
+                    el("label", { class: "meta-label" }, ["Thể loại", genresInput]),
+                    genreChipsRow,
+                    el("label", { class: "meta-label" }, ["Mô tả nội dung", overviewInput]),
+                    el("div", { class: "meta-two-col" }, [
+                        el("label", { class: "meta-label" }, ["Intro từ (giây)", introStartInput]),
+                        el("label", { class: "meta-label" }, ["Intro đến (giây)", introEndInput]),
+                    ]),
+                ]),
+            ]),
+            el("div", { class: "meta-editor-foot" }, [
+                resetMetaBtn,
+                el("div", { style: "margin-left:auto;display:flex;gap:8px" }, [saveMetaBtn]),
+            ]),
+        ], "dialog-wide");
+
+        // Support Ctrl+V clipboard image paste while editor is open
+        modalOverlay.addEventListener("paste", function (e) {
+            const items = (e.clipboardData && e.clipboardData.items) || [];
+            for (let i = 0; i < items.length; i += 1) {
+                if (items[i].type && items[i].type.indexOf("image/") === 0) {
+                    const file = items[i].getAsFile();
+                    if (file) {
+                        e.preventDefault();
+                        handlePosterFile(file);
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     /* Command palette ------------------------------------------------------- */
@@ -890,6 +1378,7 @@
         openPalette: openPalette,
         openSettings: openSettings,
         openShortcuts: openShortcuts,
+        openMetaEditor: openMetaEditor,
         hasOpenOverlay: hasOpenOverlay,
         initChrome: initChrome,
     };

@@ -32,6 +32,7 @@
     const saveBtn = document.getElementById("save-btn");
     const saveIcon = document.getElementById("save-icon");
     const saveLabel = document.getElementById("save-label");
+    const editMetaBtn = document.getElementById("edit-meta-btn");
     const resetProgressBtn = document.getElementById("reset-progress-btn");
     const markWatchedBtn = document.getElementById("mark-watched-btn");
 
@@ -291,6 +292,18 @@
         RN.toast(nowSaved ? "Đã lưu: " + title.title : "Đã bỏ lưu: " + title.title);
         renderActionsAndProgress();
     });
+
+    if (editMetaBtn) {
+        editMetaBtn.addEventListener("click", function () {
+            RN.openMetaEditor(title, function (updated) {
+                Object.assign(title, updated);
+                document.title = title.title + " | " + (document.title.split(" | ")[1] || "Rạp Nhà");
+                renderHero();
+                renderSpecs();
+                renderDynamic();
+            });
+        });
+    }
 
     resetProgressBtn.addEventListener("click", async function () {
         const keys = RN.titleVideoKeys(title);

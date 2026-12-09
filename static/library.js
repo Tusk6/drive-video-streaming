@@ -47,6 +47,7 @@
     const heroSave = document.getElementById("hero-save");
     const heroSaveIcon = document.getElementById("hero-save-icon");
     const heroSaveLabel = document.getElementById("hero-save-label");
+    const heroEdit = document.getElementById("hero-edit");
     const heroShuffle = document.getElementById("hero-shuffle");
     const heroSwitcher = document.getElementById("hero-switcher");
     const heroPoster = document.getElementById("hero-poster");
@@ -222,6 +223,12 @@
             renderAll();
         };
 
+        if (heroEdit) {
+            heroEdit.onclick = function () {
+                openEditorForTitle(t);
+            };
+        }
+
         clear(heroSwitcher);
         if (heroCandidates.length > 1) {
             heroSwitcher.hidden = false;
@@ -240,6 +247,21 @@
         } else {
             heroSwitcher.hidden = true;
         }
+    }
+
+    function applyUpdatedTitle(updated) {
+        if (!updated || !updated.key) return;
+        const list = library.titles || [];
+        const idx = list.findIndex(function (item) { return item.key === updated.key; });
+        if (idx >= 0) {
+            list[idx] = Object.assign({}, list[idx], updated);
+        }
+        window.__RN_LIBRARY__ = library;
+        renderAll();
+    }
+
+    function openEditorForTitle(titleObj) {
+        RN.openMetaEditor(titleObj, applyUpdatedTitle);
     }
 
     /* Poster Card & Landscape Card ----------------------------------------- */
@@ -305,6 +327,18 @@
             },
         }, RN.icon(saved ? "bookmarkFill" : "bookmark"));
 
+        const editBtn = el("button", {
+            class: "poster-edit",
+            type: "button",
+            title: "Sửa bìa & mô tả",
+            "aria-label": "Sửa bìa & mô tả: " + title.title,
+            onclick: function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+                openEditorForTitle(title);
+            },
+        }, RN.icon("edit"));
+
         return el("article", { class: "poster-card" }, [
             el("a", { class: "poster-link", href: "/title/" + title.key }, [
                 frame,
@@ -313,6 +347,7 @@
                     metaParts.length ? el("div", { class: "poster-meta meta-line" }, metaParts) : null,
                 ]),
             ]),
+            editBtn,
             saveBtn,
         ]);
     }
@@ -346,6 +381,18 @@
             },
         }, RN.icon(saved ? "bookmarkFill" : "bookmark"));
 
+        const rowEditBtn = el("button", {
+            class: "icon-btn",
+            type: "button",
+            title: "Sửa bìa & mô tả",
+            "aria-label": "Sửa bìa & mô tả: " + title.title,
+            onclick: function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+                openEditorForTitle(title);
+            },
+        }, RN.icon("edit"));
+
         const action = RN.playAction(title, progressMap);
         return el("div", { class: "catalog-row" }, [
             el("a", { class: "catalog-row-link", href: "/title/" + title.key }, [
@@ -357,6 +404,7 @@
             ]),
             el("div", { class: "catalog-row-aside" }, [
                 el("a", { class: "btn btn-ghost btn-sm", href: action.href }, [RN.icon("play"), action.label]),
+                rowEditBtn,
                 saveBtn,
             ]),
         ]);
