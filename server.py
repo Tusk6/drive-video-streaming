@@ -1,153 +1,315 @@
+import hashlib
+import hmac
+import html
+import json
+import math
 import os
 import re
-import json
-import hashlib
-import html
 import shutil
 import sqlite3
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2 import service_account
+from pydantic import BaseModel
 from requests.adapters import HTTPAdapter
 
-# Use Railway's persistent volume when available, and use a local folder when testing on the PC.
-DATA_DIR = Path(os.getenv("DATA_DIR", "/var/data"))
-# Store downloaded video chunks inside the persistent data directory.
-CACHE_DIR = DATA_DIR / "cache"
-# Store playback positions in SQLite on the persistent volume.
-DB_FILE = DATA_DIR / "progress.db"
-# Keep local testing compatible with the service-account.json file beside server.py.
-LOCAL_SERVICE_ACCOUNT_FILE = Path(__file__).resolve().parent / "service-account.json"
+BASE_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = BASE_DIR / "templates"
+STATIC_DIR = BASE_DIR / "static"
 
-# This is the Google Drive folder ID that contains standalone movies and series folders.
+# /var/data on Linux/Railway; ./data when testing on Windows without DATA_DIR.
+DEFAULT_DATA_DIR = "/var/data" if os.name != "nt" else str(BASE_DIR / "data")
+DATA_DIR = Path(os.getenv("DATA_DIR", DEFAULT_DATA_DIR))
+CACHE_DIR = DATA_DIR / "cache"
+SUBTITLE_CACHE_DIR = CACHE_DIR / "_subtitles"
+IMAGE_CACHE_DIR = DATA_DIR / "images"
+DB_FILE = DATA_DIR / "progress.db"
+LOCAL_SERVICE_ACCOUNT_FILE = BASE_DIR / "service-account.json"
+
+SITE_NAME = os.getenv("SITE_NAME", "Rạp Nhà").strip() or "Rạp Nhà"
 DRIVE_ROOT_FOLDER_ID = os.getenv("DRIVE_ROOT_FOLDER_ID", "1-l0SF3-SpaN3GopA5R2Aezqc17y539C9")
-# Cache each video in 8 MiB pieces to keep seeking reasonably responsive.
+DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files/"
 CHUNK_SIZE = 8 * 1024 * 1024
-# Keep the persistent video cache capped at 2 GiB to avoid filling the Railway volume.
-MAX_CACHE_TOTAL = 2 * 1024 * 1024 * 1024
-# Prefetch the next two pieces while the current piece is being watched.
+MAX_CACHE_TOTAL = int(os.getenv("MAX_CACHE_BYTES", str(2 * 1024 * 1024 * 1024)))
+MAX_IMAGE_CACHE_TOTAL = int(os.getenv("MAX_IMAGE_CACHE_BYTES", str(256 * 1024 * 1024)))
+MAX_SUBTITLE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_INFO_BYTES = 256 * 1024
 PREFETCH_CHUNKS = 2
-# Limit background prefetch concurrency so Google Drive is not unnecessarily hammered.
 PREFETCH_WORKERS = 3
-# Refresh the Google Drive library at most once per minute during normal browsing.
 LIBRARY_TTL = 60
-# Keep individual Drive file metadata in memory for five minutes.
+REFRESH_COOLDOWN = 15
 METADATA_TTL = 300
-# Only these video extensions are exposed by the streaming library.
-VIDEO_EXTENSIONS = {".mp4", ".m4v", ".webm", ".mov", ".ts"}
-# The service can optionally protect the cache-clear endpoint with a Railway variable.
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".webm", ".mov", ".ts", ".mkv"}
+SUBTITLE_EXTENSIONS = {".srt", ".vtt"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+POSTER_NAMES = {"poster", "cover", "folder", "bia"}
+BACKDROP_NAMES = {"backdrop", "fanart", "background", "banner"}
+INFO_NAMES = {"info.json", "metadata.json"}
+THUMB_WIDTHS = {480, 1280}
+FOLDER_MIME = "application/vnd.google-apps.folder"
 CACHE_ADMIN_TOKEN = os.getenv("CACHE_ADMIN_TOKEN", "").strip()
 
-# Create persistent directories before the application starts.
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
+TMDB_READ_TOKEN = os.getenv("TMDB_READ_TOKEN", "").strip()
+TMDB_LANGUAGE = os.getenv("TMDB_LANGUAGE", "vi-VN").strip() or "vi-VN"
+TMDB_IMAGE_SIZES = {"w185", "w342", "w500", "w780", "w1280", "original"}
+META_TTL_FOUND = 30 * 86400
+META_TTL_MISSING = 3 * 86400
+META_TTL_ERROR = 3600
 
-# Read the Google service-account JSON from Railway when deployed.
-service_account_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
+DRIVE_FIELDS = (
+    "files(id,name,mimeType,size,modifiedTime,thumbnailLink,hasThumbnail,"
+    "videoMediaMetadata(width,height,durationMillis))"
+)
 
-# Build Google credentials from the Railway environment variable when it exists.
-if service_account_json:
-    try:
-        # Parse the JSON string stored in the Railway variable.
-        service_account_info = json.loads(service_account_json)
-    except json.JSONDecodeError as exc:
-        # Stop startup with a clear message if the Railway variable is malformed.
-        raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON") from exc
-    # Create read-only Drive credentials without writing the secret to disk.
-    credentials = service_account.Credentials.from_service_account_info(
-        service_account_info,
-        scopes=["https://www.googleapis.com/auth/drive.readonly"],
-    )
-else:
-    # Fall back to the local service-account.json for PC testing.
-    if not LOCAL_SERVICE_ACCOUNT_FILE.exists():
-        # Explain exactly how local credentials should be supplied.
-        raise RuntimeError(
-            "Google credentials are missing. Set GOOGLE_SERVICE_ACCOUNT_JSON on Railway "
-            "or place service-account.json beside server.py for local testing."
-        )
-    # Load the local JSON key without exposing its contents.
-    credentials = service_account.Credentials.from_service_account_file(
-        str(LOCAL_SERVICE_ACCOUNT_FILE),
-        scopes=["https://www.googleapis.com/auth/drive.readonly"],
-    )
+LANGUAGE_LABELS = {
+    "vi": ("Tiếng Việt", "vi"),
+    "vie": ("Tiếng Việt", "vi"),
+    "vn": ("Tiếng Việt", "vi"),
+    "viet": ("Tiếng Việt", "vi"),
+    "en": ("English", "en"),
+    "eng": ("English", "en"),
+    "ja": ("日本語", "ja"),
+    "jpn": ("日本語", "ja"),
+    "ko": ("한국어", "ko"),
+    "kor": ("한국어", "ko"),
+    "zh": ("中文", "zh"),
+    "chs": ("中文 (简体)", "zh"),
+    "cht": ("中文 (繁體)", "zh"),
+    "fr": ("Français", "fr"),
+    "es": ("Español", "es"),
+}
 
-# Protect Google token refresh because several requests can arrive simultaneously.
+YEAR_PATTERN = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)")
+QUALITY_PATTERN = re.compile(
+    r"(?<![\w])(2160p|1080p|720p|576p|480p|4k|uhd|hdr10\+?|hdr|dolby ?vision|bluray|blu-ray|bdrip|brrip|"
+    r"web-?dl|webrip|hdrip|dvdrip|hdtv|x26[45]|h ?26[45]|hevc|aac\d?|ac3|eac3|dts(?:-hd)?|ddp?\d?|"
+    r"10bit|8bit|remux|proper|repack|extended|unrated|vietsub|thuyết minh|thuyet minh|lồng tiếng|long tieng)"
+    r"(?![\w]).*$",
+    re.IGNORECASE,
+)
+
+
+class _ChunkLock:
+    """Weakref-compatible lock wrapper."""
+
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._lock.release()
+        return False
+
+
+class ProgressPayload(BaseModel):
+    viewer_id: str = ""
+    position: float = 0.0
+    duration: float = 0.0
+    completed: bool = False
+
+
+storage_lock = threading.Lock()
+storage_initialized = False
+
+credentials_instance = None
 credentials_lock = threading.Lock()
-# Give each Python worker thread its own reusable HTTP connection pool.
 thread_local = threading.local()
-# Keep Google Drive file metadata in memory for a short period.
+
 metadata_cache = {}
-# Protect the metadata cache from concurrent access.
 metadata_lock = threading.Lock()
-# Prevent duplicate downloads of the same file chunk.
-chunk_locks = {}
-# Protect the chunk-lock dictionary itself.
+
+chunk_locks = weakref.WeakValueDictionary()
 chunk_locks_guard = threading.Lock()
-# Cache the discovered Drive library in memory.
+evict_lock = threading.Lock()
+image_evict_lock = threading.Lock()
+
 library_cache = None
-# Store the time at which the Drive library was last refreshed.
 library_cache_time = 0.0
-# Protect library refreshes so many users do not trigger simultaneous Drive listings.
 library_lock = threading.Lock()
-# Run prefetch jobs in the background.
+last_manual_refresh = 0.0
+refresh_cooldown_lock = threading.Lock()
+
+title_meta = {}
+meta_lock = threading.Lock()
+enrich_guard = threading.Lock()
+enrich_pending = False
+
 executor = ThreadPoolExecutor(max_workers=PREFETCH_WORKERS)
-# Create the FastAPI application.
-app = FastAPI(title="Drive Video Streaming")
+enrich_executor = ThreadPoolExecutor(max_workers=1)
+
+
+# ---------------------------------------------------------------------------
+# Storage
+# ---------------------------------------------------------------------------
+
+def ensure_storage():
+    global storage_initialized
+    if storage_initialized:
+        return
+    with storage_lock:
+        if storage_initialized:
+            return
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        SUBTITLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+        init_db()
+        load_title_meta()
+        storage_initialized = True
+
+
+def db_connect():
+    return sqlite3.connect(DB_FILE, timeout=30)
+
+
+def init_db():
+    connection = db_connect()
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS progress ("
+            "viewer_id TEXT NOT NULL, "
+            "video_key TEXT NOT NULL, "
+            "position REAL NOT NULL DEFAULT 0, "
+            "duration REAL NOT NULL DEFAULT 0, "
+            "updated_at INTEGER NOT NULL, "
+            "PRIMARY KEY (viewer_id, video_key)"
+            ")"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_progress_viewer "
+            "ON progress (viewer_id, updated_at DESC)"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS title_meta ("
+            "title_key TEXT PRIMARY KEY, "
+            "data TEXT NOT NULL, "
+            "updated_at INTEGER NOT NULL"
+            ")"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def load_title_meta():
+    connection = db_connect()
+    try:
+        rows = connection.execute("SELECT title_key, data FROM title_meta").fetchall()
+    finally:
+        connection.close()
+    loaded = {}
+    for key, raw in rows:
+        try:
+            loaded[key] = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+    with meta_lock:
+        title_meta.clear()
+        title_meta.update(loaded)
+
+
+def save_title_meta(key, data):
+    connection = db_connect()
+    try:
+        connection.execute(
+            "INSERT INTO title_meta (title_key, data, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(title_key) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            (key, json.dumps(data, ensure_ascii=False), int(time.time())),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+# ---------------------------------------------------------------------------
+# Google credentials & HTTP
+# ---------------------------------------------------------------------------
+
+def has_credentials_source():
+    return bool(os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON") or LOCAL_SERVICE_ACCOUNT_FILE.exists())
+
+
+def get_credentials():
+    global credentials_instance
+    if credentials_instance is not None:
+        return credentials_instance
+
+    service_account_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if service_account_json:
+        try:
+            info = json.loads(service_account_json)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=503, detail="GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON") from exc
+        credentials_instance = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/drive.readonly"]
+        )
+        return credentials_instance
+
+    if LOCAL_SERVICE_ACCOUNT_FILE.exists():
+        credentials_instance = service_account.Credentials.from_service_account_file(
+            str(LOCAL_SERVICE_ACCOUNT_FILE), scopes=["https://www.googleapis.com/auth/drive.readonly"]
+        )
+        return credentials_instance
+
+    raise HTTPException(
+        status_code=503,
+        detail=(
+            "Chưa cấu hình Google Drive credentials. "
+            "Hãy đặt biến môi trường GOOGLE_SERVICE_ACCOUNT_JSON trên Railway "
+            "hoặc đặt file service-account.json cạnh server.py khi chạy local."
+        ),
+    )
 
 
 def get_session():
-    # Reuse one HTTP connection pool per Python worker thread.
     if not hasattr(thread_local, "session"):
-        # Create a persistent requests session for this thread.
         session = requests.Session()
-        # Configure a reusable HTTPS connection pool with a small retry policy.
         adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=2)
-        # Attach the adapter to HTTPS requests.
         session.mount("https://", adapter)
-        # Attach the adapter to HTTP requests as well.
         session.mount("http://", adapter)
-        # Save the session on thread-local storage for later requests.
         thread_local.session = session
-    # Return the current thread's reusable session.
     return thread_local.session
 
 
 def get_access_token():
-    # Protect token refresh so concurrent requests do not refresh the same token twice.
     with credentials_lock:
-        # Refresh the Google token only when it is missing or expired.
-        if not credentials.valid or credentials.expired:
-            credentials.refresh(GoogleAuthRequest())
-        # Return the valid bearer token.
-        return credentials.token
+        creds = get_credentials()
+        if not creds.valid or creds.expired:
+            creds.refresh(GoogleAuthRequest())
+        return creds.token
 
 
 def drive_headers(extra=None):
-    # Build authenticated headers for Google Drive API requests.
     headers = {"Authorization": "Bearer " + get_access_token()}
-    # Add request-specific headers such as Range when supplied.
     if extra:
         headers.update(extra)
-    # Return the final header dictionary.
     return headers
 
 
 def drive_list(query, fields):
-    # Start with no page token because the Drive API may paginate large libraries.
     page_token = None
-    # Accumulate every page of matching Drive items.
     items = []
-    # Continue until Drive reports that there is no next page.
     while True:
-        # Request one page from the Drive Files API.
         response = get_session().get(
             "https://www.googleapis.com/drive/v3/files",
             params={
@@ -161,430 +323,955 @@ def drive_list(query, fields):
             headers=drive_headers(),
             timeout=(10, 30),
         )
-        # Convert Google Drive failures into a server-side error.
         if response.status_code != 200:
             response.close()
             raise HTTPException(status_code=502, detail="Google Drive library listing failed")
-        # Decode the current page.
         data = response.json()
-        # Close the HTTP response as soon as its JSON has been consumed.
         response.close()
-        # Append the current page's files and folders.
         items.extend(data.get("files", []))
-        # Read the next page token, if one exists.
         page_token = data.get("nextPageToken")
-        # Stop after the final page.
         if not page_token:
             break
-    # Return the complete list of matching items.
     return items
 
 
-def make_key(file_id):
-    # Hash the private Drive ID so public URLs do not directly expose Drive IDs.
-    digest = hashlib.sha256(file_id.encode("utf-8")).hexdigest()
-    # A 24-character prefix is enough to make accidental collisions negligible here.
-    return digest[:24]
+def fetch_limited(url, headers=None, params=None, limit=MAX_IMAGE_BYTES, timeout=(10, 30)):
+    """Download a small resource with a hard size cap. Returns (bytes|None, status)."""
+    response = get_session().get(url, params=params, headers=headers or {}, stream=True, timeout=timeout)
+    try:
+        if response.status_code != 200:
+            return None, response.status_code
+        chunks = []
+        total = 0
+        for block in response.iter_content(chunk_size=65536):
+            if not block:
+                continue
+            total += len(block)
+            if total > limit:
+                return None, 413
+            chunks.append(block)
+        return b"".join(chunks), 200
+    finally:
+        response.close()
+
+
+# ---------------------------------------------------------------------------
+# Naming helpers
+# ---------------------------------------------------------------------------
+
+def natural_sort_key(value):
+    return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", str(value or ""))]
+
+
+def split_title_and_ext(filename):
+    path = Path(filename)
+    ext = path.suffix.lower()
+    stem = path.stem if ext else filename
+    return stem, ext.lstrip(".").upper()
+
+
+def file_ext(item):
+    return Path(item.get("name", "")).suffix.lower()
+
+
+def clean_title(raw, strip_ext=True):
+    """Turn 'Inception.2010.1080p.BluRay.mkv' into ('Inception', 2010)."""
+    text = str(raw or "")
+    if strip_ext:
+        path = Path(text)
+        if path.suffix.lower() in VIDEO_EXTENSIONS:
+            text = path.stem
+    original = text.strip()
+    text = re.sub(r"\[[^\]]*\]|\{[^}]*\}", " ", text)
+    if " " not in text.strip():
+        text = re.sub(r"[._]+", " ", text)
+    else:
+        text = text.replace("_", " ")
+    year = None
+    matches = [m for m in YEAR_PATTERN.finditer(text) if m.start() > 0]
+    if matches:
+        last = matches[-1]
+        year = int(last.group(1))
+        text = text[: last.start()]
+    text = QUALITY_PATTERN.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip(" -–—_.([")
+    return (text or original), year
+
+
+def parse_episode_number(stem):
+    s = str(stem or "")
+    match = re.search(r"[Ss]\d{1,2}[ ._-]?[Ee](\d{1,4})", s)
+    if match:
+        return int(match.group(1))
+    match = re.search(r"(?i)(?:tập|tap|episode|ep|e)[ ._-]*(\d{1,4})(?!\d)", s)
+    if match:
+        return int(match.group(1))
+    numbers = re.findall(r"(?<!\d)\d{1,4}(?!\d)", s)
+    if len(numbers) == 1:
+        return int(numbers[0])
+    return None
+
+
+def resolution_label(width, height):
+    if height >= 2000 or width >= 3800:
+        return "4K"
+    if height >= 1000 or width >= 1900:
+        return "1080p"
+    if height >= 700 or width >= 1260:
+        return "720p"
+    if height > 0:
+        return f"{height}p"
+    return ""
+
+
+def make_key(raw_id):
+    return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:24]
 
 
 def is_video_file(item):
-    # Read the file name without trusting the MIME type alone.
-    name = item.get("name", "")
-    # Extract the lower-case extension.
-    extension = Path(name).suffix.lower()
-    # Accept only configured video extensions.
-    return extension in VIDEO_EXTENSIONS
+    return item.get("mimeType") != FOLDER_MIME and file_ext(item) in VIDEO_EXTENSIONS
+
+
+def is_subtitle_file(item):
+    return item.get("mimeType") != FOLDER_MIME and file_ext(item) in SUBTITLE_EXTENSIONS
+
+
+def classify_items(items):
+    groups = {"folders": [], "videos": [], "subs": [], "images": [], "json": []}
+    for item in items:
+        if item.get("mimeType") == FOLDER_MIME:
+            groups["folders"].append(item)
+            continue
+        ext = file_ext(item)
+        if ext in VIDEO_EXTENSIONS:
+            groups["videos"].append(item)
+        elif ext in SUBTITLE_EXTENSIONS:
+            groups["subs"].append(item)
+        elif ext in IMAGE_EXTENSIONS:
+            groups["images"].append(item)
+        elif ext == ".json":
+            groups["json"].append(item)
+    return groups
+
+
+def find_image(stem, image_files, suffixes):
+    base = stem.casefold()
+    wanted = {base + suffix for suffix in suffixes}
+    for image in image_files:
+        if Path(image.get("name", "")).stem.casefold() in wanted:
+            return image
+    return None
+
+
+def find_named_image(image_files, names):
+    for image in image_files:
+        if Path(image.get("name", "")).stem.casefold() in names:
+            return image
+    return None
+
+
+POSTER_SUFFIXES = ("", "-poster", ".poster", "_poster", " poster")
+BACKDROP_SUFFIXES = ("-backdrop", ".backdrop", "_backdrop", " backdrop", "-fanart", ".fanart", "_fanart", " fanart")
+THUMB_SUFFIXES = ("", "-thumb", ".thumb", "_thumb")
+
+
+def register_file_image(images, item):
+    if not item:
+        return None
+    key = make_key(f"img:file:{item['id']}:{item.get('modifiedTime', '')}")
+    images[key] = {"kind": "file", "id": item["id"], "size": int(item.get("size", 0) or 0)}
+    return key
+
+
+def register_thumb_image(images, item):
+    link = item.get("thumbnailLink")
+    if not link:
+        return None
+    key = make_key(f"img:thumb:{item['id']}:{item.get('modifiedTime', '')}")
+    images[key] = {"kind": "thumb", "id": item["id"], "link": link}
+    return key
+
+
+def img_url(key, width=None):
+    if not key:
+        return None
+    return f"/img/d/{key}" + (f"?w={width}" if width else "")
+
+
+def tmdb_img_url(path, size):
+    if not path or not isinstance(path, str):
+        return None
+    return f"/img/tmdb/{size}/{path.lstrip('/')}"
+
+
+# ---------------------------------------------------------------------------
+# Subtitles
+# ---------------------------------------------------------------------------
+
+def parse_subtitle_label(video_stem, subtitle_name):
+    sub_stem = Path(subtitle_name).stem
+    v_fold = video_stem.casefold()
+    s_fold = sub_stem.casefold()
+    if s_fold == v_fold:
+        return "Phụ đề Drive", "vi"
+    for sep in (".", "_", "-"):
+        prefix = v_fold + sep
+        if s_fold.startswith(prefix):
+            suffix = sub_stem[len(prefix):].strip(" ._-")
+            token = suffix.split(".")[0].casefold()
+            if token in LANGUAGE_LABELS:
+                return LANGUAGE_LABELS[token]
+            if suffix:
+                return suffix, "und"
+    return None
+
+
+def attach_subtitles(video_items, subtitle_items, subtitles_by_key):
+    if not subtitle_items:
+        return
+    sorted_subs = sorted(subtitle_items, key=lambda item: natural_sort_key(item.get("name", "")))
+    for video in video_items:
+        v_stem = Path(video["name"]).stem
+        matched = []
+        for sub in sorted_subs:
+            parsed = parse_subtitle_label(v_stem, sub.get("name", ""))
+            if parsed is None:
+                continue
+            label, lang = parsed
+            sub_key = make_key("sub:" + sub["id"])
+            subtitles_by_key[sub_key] = {
+                "key": sub_key,
+                "id": sub["id"],
+                "name": sub["name"],
+                "size": int(sub.get("size", 0) or 0),
+                "label": label,
+                "lang": lang,
+            }
+            matched.append({"key": sub_key, "label": label, "lang": lang})
+        video["subtitles"] = matched
+
+
+# ---------------------------------------------------------------------------
+# Library
+# ---------------------------------------------------------------------------
+
+def build_video_entry(item, entry_type, images, image_files=(), series_info=None, season_name=None):
+    stem, ext = split_title_and_ext(item["name"])
+    title, year = clean_title(item["name"])
+    vmeta = item.get("videoMediaMetadata") or {}
+    try:
+        duration = int(vmeta.get("durationMillis") or 0) / 1000.0
+    except (TypeError, ValueError):
+        duration = 0.0
+    try:
+        width = int(vmeta.get("width") or 0)
+        height = int(vmeta.get("height") or 0)
+    except (TypeError, ValueError):
+        width = height = 0
+
+    entry = {
+        "key": make_key(item["id"]),
+        "name": item["name"],
+        "title": title or stem,
+        "year": year,
+        "ext": ext,
+        "id": item["id"],
+        "size": int(item.get("size", 0) or 0),
+        "modified_time": item.get("modifiedTime", ""),
+        "type": entry_type,
+        "duration": round(duration, 1),
+        "resolution": resolution_label(width, height),
+        "ep_number": parse_episode_number(stem) if entry_type == "episode" else None,
+        "subtitles": [],
+        "thumb_img": None,
+    }
+
+    custom_still = find_image(stem, image_files, THUMB_SUFFIXES) if entry_type == "episode" else None
+    entry["thumb_img"] = register_file_image(images, custom_still) or register_thumb_image(images, item)
+
+    if series_info:
+        entry["series_name"] = series_info["name"]
+        entry["series_id"] = series_info["id"]
+        entry["series_key"] = series_info["key"]
+    if season_name:
+        entry["season"] = season_name
+    return entry
+
+
+def find_info_file(json_files, names):
+    for item in json_files:
+        if item.get("name", "").casefold() in names:
+            return {"id": item["id"], "modifiedTime": item.get("modifiedTime", "")}
+    return None
 
 
 def build_library(force=False):
-    # Use the cached library when it is still fresh and a forced refresh was not requested.
     global library_cache, library_cache_time
     now = time.time()
     if not force and library_cache is not None and now - library_cache_time < LIBRARY_TTL:
         return library_cache
 
-    # Serialize refreshes so only one request lists Google Drive at a time.
     with library_lock:
-        # Re-check the cache after waiting for another request to finish refreshing it.
         now = time.time()
         if not force and library_cache is not None and now - library_cache_time < LIBRARY_TTL:
             return library_cache
 
-        # List video files directly inside the root folder as standalone movies.
-        root_videos = drive_list(
-            "'" + DRIVE_ROOT_FOLDER_ID + "' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
-            "files(id,name,mimeType,size,modifiedTime,parents)",
-        )
-        # List only folders directly inside the root folder as series containers.
-        root_folders = drive_list(
-            "'" + DRIVE_ROOT_FOLDER_ID + "' in parents and trashed = false and mimeType = 'application/vnd.google-apps.folder'",
-            "files(id,name,mimeType,modifiedTime,parents)",
-        )
+        root = classify_items(drive_list(f"'{DRIVE_ROOT_FOLDER_ID}' in parents and trashed = false", DRIVE_FIELDS))
+        images = {}
+        subtitles_by_key = {}
 
-        # Keep only actual video files for the standalone movie section.
         movies = []
-        for item in root_videos:
-            if not is_video_file(item):
-                continue
-            # Create a stable public key derived from the Drive file ID.
-            key = make_key(item["id"])
-            # Store only the metadata the website needs.
-            movies.append({
-                "key": key,
-                "name": item["name"],
-                "id": item["id"],
-                "size": int(item.get("size", 0) or 0),
-                "type": "movie",
-            })
+        for item in root["videos"]:
+            entry = build_video_entry(item, "movie", images)
+            stem = Path(item["name"]).stem
+            entry["kind"] = "movie"
+            entry["poster_img"] = register_file_image(images, find_image(stem, root["images"], POSTER_SUFFIXES))
+            entry["backdrop_img"] = register_file_image(images, find_image(stem, root["images"], BACKDROP_SUFFIXES))
+            stem_fold = stem.casefold()
+            entry["info_file"] = find_info_file(root["json"], {stem_fold + ".json", stem_fold + ".info.json"})
+            movies.append(entry)
+        attach_subtitles(movies, root["subs"], subtitles_by_key)
+        movies.sort(key=lambda item: natural_sort_key(item["name"]))
 
-        # Sort standalone movies naturally by name.
-        movies.sort(key=lambda item: item["name"].lower())
-        # Prepare the series list.
         series = []
+        for folder in sorted(root["folders"], key=lambda item: natural_sort_key(item["name"])):
+            series_key = make_key("series:" + folder["id"])
+            series_meta = {"id": folder["id"], "name": folder["name"], "key": series_key}
+            children = classify_items(drive_list(f"'{folder['id']}' in parents and trashed = false", DRIVE_FIELDS))
 
-        # Inspect each root-level folder and treat it as one series.
-        for folder in root_folders:
-            # List only direct children of this series folder.
-            episodes_raw = drive_list(
-                "'" + folder["id"] + "' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
-                "files(id,name,mimeType,size,modifiedTime,parents)",
-            )
-            # Keep only supported video files.
-            episodes = []
-            for item in episodes_raw:
-                if not is_video_file(item):
-                    continue
-                # Generate the same stable key every time this file is discovered.
-                key = make_key(item["id"])
-                # Store the episode's public metadata.
-                episodes.append({
-                    "key": key,
-                    "name": item["name"],
-                    "id": item["id"],
-                    "size": int(item.get("size", 0) or 0),
-                    "type": "episode",
-                    "series_name": folder["name"],
-                    "series_id": folder["id"],
-                })
-            # Ignore empty folders so the homepage stays clean.
+            episodes = [
+                build_video_entry(item, "episode", images, children["images"], series_info=series_meta)
+                for item in children["videos"]
+            ]
+            attach_subtitles(episodes, children["subs"], subtitles_by_key)
+            episodes.sort(key=lambda item: natural_sort_key(item["name"]))
+
+            # One nested season level: Series / Season 1 / E01.mp4
+            for season_folder in sorted(children["folders"], key=lambda item: natural_sort_key(item["name"])):
+                season = classify_items(
+                    drive_list(f"'{season_folder['id']}' in parents and trashed = false", DRIVE_FIELDS)
+                )
+                season_eps = [
+                    build_video_entry(
+                        item, "episode", images, season["images"],
+                        series_info=series_meta, season_name=season_folder["name"],
+                    )
+                    for item in season["videos"]
+                ]
+                attach_subtitles(season_eps, season["subs"], subtitles_by_key)
+                season_eps.sort(key=lambda item: natural_sort_key(item["name"]))
+                episodes.extend(season_eps)
+
             if not episodes:
                 continue
-            # Sort episodes naturally by filename.
-            episodes.sort(key=lambda item: item["name"].lower())
-            # Use a stable key for the series itself.
-            series_key = make_key("series:" + folder["id"])
-            # Add the complete series object.
+
+            title, year = clean_title(folder["name"], strip_ext=False)
+            latest = max([folder.get("modifiedTime", "")] + [ep.get("modified_time", "") for ep in episodes])
             series.append({
                 "key": series_key,
+                "kind": "series",
                 "name": folder["name"],
+                "title": title,
+                "year": year,
                 "id": folder["id"],
-                "type": "series",
+                "modified_time": latest,
+                "total_size": sum(ep["size"] for ep in episodes),
                 "episodes": episodes,
+                "poster_img": register_file_image(images, find_named_image(children["images"], POSTER_NAMES)),
+                "backdrop_img": register_file_image(images, find_named_image(children["images"], BACKDROP_NAMES)),
+                "info_file": find_info_file(children["json"], INFO_NAMES),
             })
 
-        # Sort series naturally by folder name.
-        series.sort(key=lambda item: item["name"].lower())
-        # Flatten all video entries for fast key resolution during streaming and progress calls.
         by_key = {}
+        titles_by_key = {}
         for movie in movies:
             by_key[movie["key"]] = movie
+            titles_by_key[movie["key"]] = movie
         for show in series:
+            titles_by_key[show["key"]] = show
             for episode in show["episodes"]:
                 by_key[episode["key"]] = episode
+        for entry in titles_by_key.values():
+            info = entry.get("info_file")
+            entry["info_version"] = f"{info['id']}:{info['modifiedTime']}" if info else ""
 
-        # Build the final in-memory library object.
-        library_cache = {"movies": movies, "series": series, "by_key": by_key}
-        # Record when this library was refreshed.
+        library_cache = {
+            "movies": movies,
+            "series": series,
+            "by_key": by_key,
+            "titles_by_key": titles_by_key,
+            "subtitles_by_key": subtitles_by_key,
+            "images_by_key": images,
+            "refreshed_at": int(time.time()),
+        }
         library_cache_time = time.time()
-        # Return the fresh library.
+        schedule_enrichment()
         return library_cache
 
 
+# ---------------------------------------------------------------------------
+# Metadata enrichment (info.json on Drive + optional TMDB)
+# ---------------------------------------------------------------------------
+
+def tmdb_enabled():
+    return bool(TMDB_API_KEY or TMDB_READ_TOKEN)
+
+
+def tmdb_get(path, params):
+    params = dict(params or {})
+    headers = {"Accept": "application/json"}
+    if TMDB_READ_TOKEN:
+        headers["Authorization"] = "Bearer " + TMDB_READ_TOKEN
+    else:
+        params["api_key"] = TMDB_API_KEY
+    response = get_session().get("https://api.themoviedb.org/3" + path, params=params, headers=headers, timeout=(5, 15))
+    try:
+        if response.status_code != 200:
+            raise RuntimeError(f"TMDB HTTP {response.status_code}")
+        return response.json()
+    finally:
+        response.close()
+
+
+def tmdb_lookup(kind, query, year=None, tmdb_id=None, tmdb_type=None):
+    ttype = tmdb_type if tmdb_type in ("tv", "movie") else ("tv" if kind == "series" else "movie")
+    if not tmdb_id:
+        params = {"query": query, "language": TMDB_LANGUAGE, "include_adult": "false"}
+        year_param = "first_air_date_year" if ttype == "tv" else "year"
+        if year:
+            params[year_param] = year
+        results = tmdb_get(f"/search/{ttype}", params).get("results") or []
+        if not results and year:
+            params.pop(year_param, None)
+            results = tmdb_get(f"/search/{ttype}", params).get("results") or []
+        if not results:
+            return None
+        tmdb_id = results[0]["id"]
+
+    detail = tmdb_get(f"/{ttype}/{tmdb_id}", {"language": TMDB_LANGUAGE})
+    overview = detail.get("overview") or ""
+    tagline = detail.get("tagline") or ""
+    if not overview and not TMDB_LANGUAGE.lower().startswith("en"):
+        english = tmdb_get(f"/{ttype}/{tmdb_id}", {"language": "en-US"})
+        overview = english.get("overview") or ""
+        tagline = tagline or english.get("tagline") or ""
+    date = detail.get("first_air_date") if ttype == "tv" else detail.get("release_date")
+    vote_count = detail.get("vote_count") or 0
+    runtime = detail.get("runtime") if ttype == "movie" else None
+    return {
+        "tmdb_id": tmdb_id,
+        "tmdb_type": ttype,
+        "tmdb_title": detail.get("name") if ttype == "tv" else detail.get("title"),
+        "original_title": detail.get("original_name") if ttype == "tv" else detail.get("original_title"),
+        "year": int(date[:4]) if date and date[:4].isdigit() else None,
+        "overview": overview,
+        "tagline": tagline,
+        "genres": [g.get("name") for g in detail.get("genres") or [] if g.get("name")],
+        "rating": round(float(detail.get("vote_average") or 0), 1) if vote_count > 0 else None,
+        "poster_path": detail.get("poster_path"),
+        "backdrop_path": detail.get("backdrop_path"),
+        "runtime": int(runtime) if runtime else None,
+    }
+
+
+def sanitize_info(raw):
+    if not isinstance(raw, dict):
+        return {}
+    info = {}
+    for field in ("title", "original_title", "overview", "tagline"):
+        value = raw.get(field)
+        if isinstance(value, str) and value.strip():
+            info[field] = value.strip()[:4000]
+    for field in ("year", "tmdb_id"):
+        try:
+            if raw.get(field) is not None:
+                info[field] = int(raw[field])
+        except (TypeError, ValueError):
+            pass
+    for field in ("rating", "intro_start", "intro_end"):
+        try:
+            if raw.get(field) is not None:
+                value = float(raw[field])
+                if math.isfinite(value) and value >= 0:
+                    info[field] = round(value, 2)
+        except (TypeError, ValueError):
+            pass
+    if raw.get("tmdb_type") in ("tv", "movie"):
+        info["tmdb_type"] = raw["tmdb_type"]
+    genres = raw.get("genres")
+    if isinstance(genres, list):
+        info["genres"] = [str(g).strip()[:40] for g in genres if str(g).strip()][:10]
+    return info
+
+
+def fetch_info_json(file_id):
+    data, status = fetch_limited(
+        DRIVE_FILES_URL + file_id, headers=drive_headers(), params={"alt": "media"}, limit=MAX_INFO_BYTES
+    )
+    if data is None:
+        raise RuntimeError(f"info.json download failed ({status})")
+    return sanitize_info(json.loads(data.decode("utf-8-sig")))
+
+
+def meta_needs_refresh(entry, existing, now):
+    if existing is None:
+        return True
+    if existing.get("info_version", "") != entry.get("info_version", ""):
+        return True
+    status = existing.get("tmdb_status")
+    age = now - int(existing.get("fetched_at", 0))
+    if not tmdb_enabled():
+        return status != "disabled"
+    if status == "disabled":
+        return True
+    if status == "found":
+        return age > META_TTL_FOUND
+    if status == "not_found":
+        return age > META_TTL_MISSING
+    return age > META_TTL_ERROR
+
+
+def enrich_title(entry):
+    data = {"info_version": entry.get("info_version", ""), "fetched_at": int(time.time()), "info": {}, "tmdb": {}}
+    if entry.get("info_file"):
+        try:
+            data["info"] = fetch_info_json(entry["info_file"]["id"])
+        except Exception:
+            data["info"] = {}
+    if not tmdb_enabled():
+        data["tmdb_status"] = "disabled"
+        return data
+    info = data["info"]
+    try:
+        found = tmdb_lookup(
+            entry.get("kind", "movie"),
+            info.get("title") or entry.get("title") or entry.get("name"),
+            info.get("year") or entry.get("year"),
+            tmdb_id=info.get("tmdb_id"),
+            tmdb_type=info.get("tmdb_type"),
+        )
+        data["tmdb"] = found or {}
+        data["tmdb_status"] = "found" if found else "not_found"
+    except Exception:
+        data["tmdb_status"] = "error"
+    return data
+
+
+def run_enrichment(force=False):
+    global enrich_pending
+    try:
+        library = library_cache
+        if library is None:
+            return
+        ensure_storage()
+        now = time.time()
+        for key, entry in list(library["titles_by_key"].items()):
+            with meta_lock:
+                existing = title_meta.get(key)
+            if not force and not meta_needs_refresh(entry, existing, now):
+                continue
+            data = enrich_title(entry)
+            with meta_lock:
+                title_meta[key] = data
+            try:
+                save_title_meta(key, data)
+            except sqlite3.Error:
+                pass
+    finally:
+        with enrich_guard:
+            enrich_pending = False
+
+
+def schedule_enrichment(force=False):
+    global enrich_pending
+    with enrich_guard:
+        if enrich_pending:
+            return
+        enrich_pending = True
+    enrich_executor.submit(run_enrichment, force)
+
+
+def merged_meta(key):
+    with meta_lock:
+        raw = title_meta.get(key)
+    if not raw:
+        return {}
+    merged = {}
+    for source in (raw.get("tmdb") or {}, raw.get("info") or {}):
+        for field, value in source.items():
+            if value not in (None, "", []):
+                merged[field] = value
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Public serialization
+# ---------------------------------------------------------------------------
+
+def fold(value):
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def public_video(item):
+    thumb_key = item.get("thumb_img")
+    payload = {
+        "key": item["key"],
+        "name": item["name"],
+        "title": item["title"],
+        "ext": item["ext"],
+        "size": item["size"],
+        "modified_time": item.get("modified_time", ""),
+        "duration": item.get("duration", 0),
+        "resolution": item.get("resolution", ""),
+        "subtitles": item.get("subtitles", []),
+        "thumb": img_url(thumb_key, 480),
+        "thumb_large": img_url(thumb_key, 1280),
+    }
+    if item.get("ep_number") is not None:
+        payload["ep_number"] = item["ep_number"]
+    if item.get("season"):
+        payload["season"] = item["season"]
+    if item.get("series_key"):
+        payload["series_key"] = item["series_key"]
+        payload["series_name"] = item["series_name"]
+    return payload
+
+
+def public_title(entry, include_episodes=True):
+    meta = merged_meta(entry["key"])
+    display = meta.get("title") or entry["title"]
+    alt_title = None
+    for candidate in (meta.get("tmdb_title"), meta.get("original_title")):
+        if candidate and fold(candidate) != fold(display):
+            alt_title = candidate
+            break
+
+    data = {
+        "key": entry["key"],
+        "kind": entry["kind"],
+        "name": entry["name"],
+        "title": display,
+        "alt_title": alt_title,
+        "year": meta.get("year") or entry.get("year"),
+        "overview": meta.get("overview", ""),
+        "tagline": meta.get("tagline", ""),
+        "genres": meta.get("genres") or [],
+        "rating": meta.get("rating"),
+        "poster": img_url(entry.get("poster_img")) or tmdb_img_url(meta.get("poster_path"), "w500"),
+        "backdrop": img_url(entry.get("backdrop_img")) or tmdb_img_url(meta.get("backdrop_path"), "w1280"),
+        "modified_time": entry.get("modified_time", ""),
+    }
+
+    if entry["kind"] == "movie":
+        video = public_video(entry)
+        video["file_title"] = video.pop("title")
+        data = {**video, **data}
+        if not data["backdrop"]:
+            data["backdrop"] = video["thumb_large"]
+        if not data["duration"] and meta.get("runtime"):
+            data["duration"] = meta["runtime"] * 60
+        data["intro_start"] = meta.get("intro_start")
+        data["intro_end"] = meta.get("intro_end")
+        return data
+
+    episodes = entry["episodes"]
+    seasons = []
+    for ep in episodes:
+        if ep.get("season") and ep["season"] not in seasons:
+            seasons.append(ep["season"])
+    first = public_video(episodes[0])
+    data.update({
+        "episode_count": len(episodes),
+        "total_size": entry.get("total_size", 0),
+        "seasons": seasons,
+        "resolution": first["resolution"],
+        "first_episode_key": first["key"],
+        "intro_start": meta.get("intro_start"),
+        "intro_end": meta.get("intro_end"),
+    })
+    if not data["backdrop"]:
+        data["backdrop"] = first["thumb_large"]
+    if include_episodes:
+        data["episodes"] = [public_video(ep) for ep in episodes]
+    return data
+
+
+def all_public_titles(library, include_episodes=True):
+    return [public_title(entry, include_episodes) for entry in library["movies"] + library["series"]]
+
+
+def serialize_public_library(library):
+    return {
+        "site_name": SITE_NAME,
+        "refreshed_at": library.get("refreshed_at", int(time.time())),
+        "tmdb_enabled": tmdb_enabled(),
+        "titles": all_public_titles(library),
+    }
+
+
+def related_titles(library, title_key, limit=12):
+    titles = all_public_titles(library, include_episodes=False)
+    current = next((t for t in titles if t["key"] == title_key), None)
+    if current is None:
+        return []
+    genres = set(current.get("genres") or [])
+    others = [t for t in titles if t["key"] != title_key]
+
+    def score(item):
+        overlap = len(genres & set(item.get("genres") or []))
+        return (overlap * 10 + (1 if item["kind"] == current["kind"] else 0), item.get("modified_time", ""))
+
+    others.sort(key=score, reverse=True)
+    return others[:limit]
+
+
+# ---------------------------------------------------------------------------
+# Lookups
+# ---------------------------------------------------------------------------
+
 def get_video(video_key):
-    # Normalize the URL key so accidental surrounding spaces do not matter.
     key = video_key.strip().lower()
-    # Resolve the key against the current Drive library.
     video = build_library()["by_key"].get(key)
-    # Return 404 when the video no longer exists in the Drive library.
     if video is None:
-        # Force one refresh because a newly uploaded file may not be in the 60-second cache yet.
         video = build_library(force=True)["by_key"].get(key)
-    # Reject unknown or deleted files.
     if video is None:
         raise HTTPException(status_code=404, detail="Video not found")
-    # Return both the stable key and its Drive metadata.
     return key, video
 
 
+def get_subtitle_meta(sub_key):
+    key = sub_key.strip().lower()
+    sub = build_library()["subtitles_by_key"].get(key)
+    if sub is None:
+        sub = build_library(force=True)["subtitles_by_key"].get(key)
+    if sub is None:
+        raise HTTPException(status_code=404, detail="Subtitle not found")
+    return sub
+
+
 def get_metadata(file_id):
-    # Read the current time for metadata cache expiry calculations.
     now = time.time()
-    # Check the in-memory metadata cache first.
     with metadata_lock:
         cached = metadata_cache.get(file_id)
         if cached and now - cached["time"] < METADATA_TTL:
             return cached["data"]
-
-    # Request only the metadata required by the streaming layer.
     response = get_session().get(
-        "https://www.googleapis.com/drive/v3/files/" + file_id,
+        DRIVE_FILES_URL + file_id,
         params={"fields": "id,name,size,mimeType"},
         headers=drive_headers(),
         timeout=(10, 30),
     )
-    # Convert Drive errors into a clean server response.
     if response.status_code != 200:
         response.close()
         raise HTTPException(status_code=502, detail="Google Drive metadata error")
-    # Decode the metadata JSON.
     data = response.json()
-    # Close the response immediately after decoding it.
     response.close()
-    # Streaming requires a known file size.
     if "size" not in data:
         raise HTTPException(status_code=502, detail="Google Drive did not return file size")
-    # Normalize the size to an integer.
     data["size"] = int(data["size"])
-    # Save the metadata for subsequent requests.
     with metadata_lock:
         metadata_cache[file_id] = {"time": now, "data": data}
-    # Return the metadata.
     return data
 
 
+# ---------------------------------------------------------------------------
+# Chunk cache
+# ---------------------------------------------------------------------------
+
 def get_chunk_lock(file_id, index):
-    # Use the Drive ID and chunk number as a unique cache-lock key.
     key = (file_id, index)
-    # Protect creation of new lock objects.
     with chunk_locks_guard:
-        if key not in chunk_locks:
-            # Create a lock only when this chunk is first requested.
-            chunk_locks[key] = threading.Lock()
-        # Return the lock used by this chunk.
-        return chunk_locks[key]
+        lock = chunk_locks.get(key)
+        if lock is None:
+            lock = _ChunkLock()
+            chunk_locks[key] = lock
+        return lock
 
 
 def cache_dir(file_id):
-    # Keep each video's cache pieces in its own directory.
+    ensure_storage()
     path = CACHE_DIR / file_id
-    # Create the directory when the first chunk is needed.
     path.mkdir(parents=True, exist_ok=True)
-    # Return the per-video cache directory.
     return path
 
 
 def chunk_path(file_id, index):
-    # Use fixed-width chunk names to keep directory listings predictable.
     return cache_dir(file_id) / ("chunk_%08d.bin" % index)
 
 
-def evict_cache():
-    # Collect all cached chunks and their access times.
-    files = []
-    # Track total cache bytes.
+def touch_cache_file(path):
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def directory_stats(directory, pattern):
+    if not directory.exists():
+        return 0, 0
     total = 0
-    # Walk every video cache directory.
-    for path in CACHE_DIR.rglob("chunk_*.bin"):
+    count = 0
+    for path in directory.rglob(pattern):
         try:
-            # Read file metadata once.
-            stat = path.stat()
-            # Add this chunk to the total size.
-            total += stat.st_size
-            # Save access time, path and size for eviction sorting.
-            files.append((stat.st_atime, path, stat.st_size))
+            total += path.stat().st_size
+            count += 1
         except OSError:
-            # Ignore chunks that disappear during the scan.
             pass
-    # Stop immediately when the cache is below the configured limit.
-    if total <= MAX_CACHE_TOTAL:
-        return
-    # Remove least-recently-used chunks first.
-    files.sort(key=lambda item: item[0])
-    # Delete old chunks until the cache is back below its limit.
-    for _, path, size in files:
-        if total <= MAX_CACHE_TOTAL:
-            break
-        try:
-            # Remove the selected cached chunk.
-            path.unlink()
-            # Keep the running total accurate.
-            total -= size
-        except OSError:
-            # Ignore chunks already removed by another operation.
-            pass
+    return total, count
+
+
+def get_cache_stats():
+    return directory_stats(CACHE_DIR, "chunk_*.bin")
+
+
+def evict_directory(directory, pattern, limit, lock):
+    with lock:
+        if not directory.exists():
+            return
+        files = []
+        total = 0
+        for path in directory.rglob(pattern):
+            try:
+                stat = path.stat()
+                total += stat.st_size
+                files.append((stat.st_mtime, path, stat.st_size))
+            except OSError:
+                pass
+        if total <= limit:
+            return
+        files.sort(key=lambda item: item[0])
+        for _, path, size in files:
+            if total <= limit:
+                break
+            try:
+                path.unlink()
+                total -= size
+            except OSError:
+                pass
+
+
+def evict_cache():
+    evict_directory(CACHE_DIR, "chunk_*.bin", MAX_CACHE_TOTAL, evict_lock)
 
 
 def clear_cache():
-    # Ensure the cache root exists before deleting its contents.
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    # Iterate over every cached video directory or file.
-    for child in CACHE_DIR.iterdir():
-        try:
-            # Recursively delete video cache directories.
-            if child.is_dir():
-                shutil.rmtree(child)
-            else:
-                # Delete unexpected files without touching progress.db.
-                child.unlink()
-        except OSError:
-            # Ignore a file that disappears during cleanup.
-            pass
+    ensure_storage()
+    for directory, lock in ((CACHE_DIR, evict_lock), (IMAGE_CACHE_DIR, image_evict_lock)):
+        with lock:
+            for child in directory.iterdir():
+                try:
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                except OSError:
+                    pass
+    SUBTITLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def download_chunk(file_id, index, file_size):
-    # Calculate the first byte represented by this cache chunk.
     start = index * CHUNK_SIZE
-    # Refuse requests beyond the end of the file.
-    if start >= file_size:
+    if file_size <= 0 or start >= file_size:
         return None
-    # Calculate the final byte represented by this chunk.
     end = min(start + CHUNK_SIZE - 1, file_size - 1)
-    # Calculate how many bytes the completed chunk must contain.
     expected = end - start + 1
-    # Resolve the chunk's persistent cache path.
     path = chunk_path(file_id, index)
 
-    # Prevent multiple viewers from downloading the same chunk simultaneously.
     with get_chunk_lock(file_id, index):
         try:
-            # Reuse a complete cached chunk without contacting Drive again.
             if path.exists() and path.stat().st_size == expected:
-                # Update access time so active chunks are less likely to be evicted.
-                os.utime(path, None)
-                # Return the valid cache file.
+                touch_cache_file(path)
                 return path
         except OSError:
-            # Treat a disappearing or inaccessible cache file as a cache miss.
             pass
 
-        # Build the Drive media endpoint for this file.
-        url = "https://www.googleapis.com/drive/v3/files/" + file_id
-        # Request exactly the byte range needed for this chunk.
         response = get_session().get(
-            url,
+            DRIVE_FILES_URL + file_id,
             params={"alt": "media"},
             headers=drive_headers({"Range": "bytes=%d-%d" % (start, end)}),
             stream=True,
             timeout=(10, 120),
         )
-        # Google Drive must return HTTP 206 for a valid byte-range request.
         if response.status_code != 206:
             response.close()
             raise HTTPException(status_code=502, detail="Google Drive range request failed")
 
-        # Validate Drive's Content-Range before writing anything to the cache.
         content_range = response.headers.get("Content-Range", "")
         match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range)
         if not match or int(match.group(1)) != start or int(match.group(2)) != end:
             response.close()
             raise HTTPException(status_code=502, detail="Unexpected Google Drive byte range")
 
-        # Write to a temporary file so an interrupted download cannot corrupt a valid chunk.
-        temp = path.with_suffix(".tmp")
+        temp = path.with_suffix(f".{threading.get_ident()}.tmp")
         written = 0
         try:
-            # Stream Drive data to disk in 1 MiB blocks.
             with open(temp, "wb") as output:
                 for block in response.iter_content(chunk_size=1024 * 1024):
                     if block:
                         output.write(block)
                         written += len(block)
-            # Reject incomplete data before publishing the cache chunk.
             if written != expected:
                 raise HTTPException(status_code=502, detail="Incomplete chunk from Google Drive")
-            # Atomically publish the complete chunk.
             os.replace(temp, path)
-            # Enforce the global cache size limit after the successful download.
             evict_cache()
-            # Return the completed cache path.
             return path
         finally:
-            # Always close the Google response.
             response.close()
             try:
-                # Remove an unfinished temporary file if one remains.
                 temp.unlink(missing_ok=True)
             except OSError:
-                # Ignore cleanup races.
                 pass
 
 
 def prefetch(file_id, first_index, file_size):
-    # Calculate the final valid chunk index for this video.
+    if file_size <= 0:
+        return
     last_index = (file_size - 1) // CHUNK_SIZE
-    # Download the next few chunks in the background.
     for offset in range(1, PREFETCH_CHUNKS + 1):
-        # Calculate the next chunk number.
         index = first_index + offset
-        # Stop when the end of the video is reached.
         if index > last_index:
             break
         try:
-            # Populate the cache in the background.
             download_chunk(file_id, index, file_size)
         except Exception:
-            # Prefetch errors must never interrupt the active playback request.
             pass
 
 
 def iter_range(file_id, start, end, file_size):
-    # Identify the first cache chunk touched by the requested byte range.
-    first = start // CHUNK_SIZE
-    # Identify the last cache chunk touched by the requested byte range.
-    last = end // CHUNK_SIZE
-    # Stream each required cache chunk in order.
-    for index in range(first, last + 1):
-        # Download the chunk on demand or reuse the existing cache file.
+    if file_size <= 0 or start > end:
+        return
+    for index in range(start // CHUNK_SIZE, end // CHUNK_SIZE + 1):
         path = download_chunk(file_id, index, file_size)
-        # Stop safely if no chunk exists beyond the file size.
         if path is None:
             return
-        # Calculate the beginning of this cache chunk in the original video.
+        touch_cache_file(path)
         chunk_start = index * CHUNK_SIZE
-        # Calculate where the requested range starts inside this chunk.
         offset = max(start, chunk_start) - chunk_start
-        # Calculate where the requested range ends inside this chunk.
         limit = min(end, chunk_start + CHUNK_SIZE - 1) - chunk_start
-        # Open the cached chunk for streaming.
         with open(path, "rb") as source:
-            # Seek directly to the requested byte inside the chunk.
             source.seek(offset)
-            # Calculate how many bytes remain to be streamed from this chunk.
             remaining = limit - offset + 1
-            # Stream in 1 MiB blocks.
             while remaining > 0:
-                # Read no more than 1 MiB at a time.
                 block = source.read(min(1024 * 1024, remaining))
-                # Stop if the cache file unexpectedly ends.
                 if not block:
                     return
-                # Reduce the remaining byte count.
                 remaining -= len(block)
-                try:
-                    # Refresh the access time for LRU eviction.
-                    os.utime(path, None)
-                except OSError:
-                    # Ignore access-time failures.
-                    pass
-                # Yield the block to FastAPI's streaming response.
                 yield block
 
 
 def parse_range(header, file_size):
-    # Without a Range header, serve the complete file.
+    if file_size <= 0:
+        if header:
+            raise HTTPException(status_code=416, detail="Range not satisfiable")
+        return 0, -1
     if not header:
         return 0, file_size - 1
-    # Accept the standard single-range syntax used by HTML5 video players.
     match = re.fullmatch(r"bytes=(\d*)-(\d*)", header.strip())
-    # Reject malformed or multi-range requests.
     if not match:
         raise HTTPException(status_code=416, detail="Invalid Range header")
-    # Extract the optional start and end values.
     start_text, end_text = match.groups()
-    # Reject a range that specifies neither boundary.
     if not start_text and not end_text:
         raise HTTPException(status_code=416, detail="Invalid Range header")
-    # Handle suffix ranges such as bytes=-500000.
     if not start_text:
         length = int(end_text)
         if length <= 0:
@@ -592,605 +1279,516 @@ def parse_range(header, file_size):
         start = max(file_size - length, 0)
         end = file_size - 1
     else:
-        # Handle ranges such as bytes=100000- or bytes=100000-200000.
         start = int(start_text)
         end = int(end_text) if end_text else file_size - 1
         if start >= file_size or start > end:
             raise HTTPException(status_code=416, detail="Range not satisfiable")
         end = min(end, file_size - 1)
-    # Return the normalized byte range.
     return start, end
 
 
-def init_db():
-    # Open the persistent SQLite progress database.
-    connection = sqlite3.connect(DB_FILE, timeout=30)
+# ---------------------------------------------------------------------------
+# Images
+# ---------------------------------------------------------------------------
+
+def sniff_image_type(data):
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return None
+
+
+IMAGE_CACHE_HEADERS = {"Cache-Control": "public, max-age=604800, immutable"}
+
+
+def serve_cached_image(path):
     try:
-        # Create the progress table if this is the first startup.
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS progress ("
-            "viewer_id TEXT NOT NULL, "
-            "video_key TEXT NOT NULL, "
-            "position REAL NOT NULL DEFAULT 0, "
-            "duration REAL NOT NULL DEFAULT 0, "
-            "updated_at INTEGER NOT NULL, "
-            "PRIMARY KEY (viewer_id, video_key)"
-            ")"
-        )
-        # Persist the schema creation.
-        connection.commit()
+        data = path.read_bytes()
+    except OSError:
+        return None
+    media_type = sniff_image_type(data)
+    if not media_type:
+        return None
+    touch_cache_file(path)
+    return Response(content=data, media_type=media_type, headers=IMAGE_CACHE_HEADERS)
+
+
+def store_and_serve_image(path, data):
+    media_type = sniff_image_type(data)
+    if not media_type:
+        raise HTTPException(status_code=502, detail="Remote file is not an image")
+    temp = path.with_suffix(f".{threading.get_ident()}.tmp")
+    try:
+        temp.write_bytes(data)
+        os.replace(temp, path)
+    except OSError:
+        pass
     finally:
-        # Close the SQLite connection.
-        connection.close()
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    evict_directory(IMAGE_CACHE_DIR, "*.img", MAX_IMAGE_CACHE_TOTAL, image_evict_lock)
+    return Response(content=data, media_type=media_type, headers=IMAGE_CACHE_HEADERS)
 
 
-# Initialize SQLite before accepting HTTP requests.
-init_db()
+def download_drive_image(info, width):
+    if info["kind"] == "file":
+        if info.get("size", 0) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Image is too large")
+        data, _ = fetch_limited(DRIVE_FILES_URL + info["id"], headers=drive_headers(), params={"alt": "media"})
+    else:
+        link = re.sub(r"=s\d+(?:-[a-z0-9-]+)?$", f"=w{width}", info["link"])
+        data, _ = fetch_limited(link, headers=drive_headers())
+        if data is None:
+            data, _ = fetch_limited(link)
+    if data is None:
+        raise HTTPException(status_code=502, detail="Image download failed")
+    return data
+
+
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_storage()
+    yield
+    executor.shutdown(wait=False)
+    enrich_executor.shutdown(wait=False)
+
+
+app = FastAPI(title="Drive Video Streaming", lifespan=lifespan)
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+def decode_subtitle_bytes(raw_bytes):
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw_bytes.decode("utf-16", errors="replace")
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw_bytes.decode("cp1258", errors="replace")
+
+
+def srt_to_webvtt(text):
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").strip()
+    if normalized.startswith("WEBVTT"):
+        return normalized + "\n"
+
+    def _fix(match):
+        sh, sm, ss, sms, eh, em, es, ems = match.groups()
+        return f"{int(sh):02d}:{sm}:{ss}.{sms} --> {int(eh):02d}:{em}:{es}.{ems}"
+
+    converted = re.sub(
+        r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})",
+        _fix,
+        normalized,
+    )
+    return "WEBVTT\n\n" + converted + "\n"
+
+
+def fetch_subtitle_vtt(sub_meta):
+    ensure_storage()
+    SUBTITLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached_path = SUBTITLE_CACHE_DIR / f"{sub_meta['id']}.vtt"
+    if cached_path.exists():
+        return cached_path.read_text(encoding="utf-8")
+    if sub_meta.get("size", 0) > MAX_SUBTITLE_BYTES:
+        raise HTTPException(status_code=413, detail="Subtitle file is too large")
+    raw, _ = fetch_limited(
+        DRIVE_FILES_URL + sub_meta["id"], headers=drive_headers(), params={"alt": "media"}, limit=MAX_SUBTITLE_BYTES
+    )
+    if raw is None:
+        raise HTTPException(status_code=502, detail="Google Drive subtitle download failed")
+    vtt_text = srt_to_webvtt(decode_subtitle_bytes(raw))
+    try:
+        cached_path.write_text(vtt_text, encoding="utf-8")
+    except OSError:
+        pass
+    return vtt_text
+
+
+def is_valid_admin_token(request: Request):
+    if not CACHE_ADMIN_TOKEN:
+        return False
+    supplied = request.headers.get("X-Cache-Admin-Token", "")
+    return bool(supplied) and hmac.compare_digest(supplied, CACHE_ADMIN_TOKEN)
+
+
+def safe_json_for_html(data):
+    raw = json.dumps(data, ensure_ascii=False)
+    return raw.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def safe_text(value):
+    return html.escape(str(value), quote=True)
+
+
+def render_template(template_name, replacements, status_code=200):
+    content = (TEMPLATES_DIR / template_name).read_text(encoding="utf-8")
+    replacements = {"__SITE_NAME__": safe_text(SITE_NAME), **replacements}
+    for placeholder, value in replacements.items():
+        content = content.replace(placeholder, value)
+    return HTMLResponse(content, status_code=status_code)
+
+
+def not_found_page(message):
+    return render_template("404.html", {"__MESSAGE__": safe_text(message)}, status_code=404)
 
 
 @app.get("/health")
 def health():
-    # Read the current library to report its movie and series counts.
-    library = build_library()
-    # Return simple health information for Railway and manual checks.
-    return {
-        "status": "ok",
-        "movies": len(library["movies"]),
-        "series": len(library["series"]),
-        "episodes": sum(len(show["episodes"]) for show in library["series"]),
+    ensure_storage()
+    cache_bytes, cached_chunks = get_cache_stats()
+    image_bytes, cached_images = directory_stats(IMAGE_CACHE_DIR, "*.img")
+    with meta_lock:
+        meta_count = len(title_meta)
+    base = {
         "chunk_size_mb": CHUNK_SIZE // 1024 // 1024,
+        "cache_used_mb": round(cache_bytes / 1024 / 1024, 2),
         "cache_limit_gb": round(MAX_CACHE_TOTAL / 1024 / 1024 / 1024, 2),
+        "cached_chunks": cached_chunks,
+        "image_cache_mb": round(image_bytes / 1024 / 1024, 2),
+        "cached_images": cached_images,
+        "credentials_configured": has_credentials_source(),
+        "tmdb_enabled": tmdb_enabled(),
+        "metadata_entries": meta_count,
     }
+    try:
+        library = build_library()
+        return {
+            "status": "ok",
+            "movies": len(library["movies"]),
+            "series": len(library["series"]),
+            "episodes": sum(len(show["episodes"]) for show in library["series"]),
+            **base,
+        }
+    except HTTPException as exc:
+        return {"status": "degraded", "error": exc.detail, "movies": 0, "series": 0, "episodes": 0, **base}
 
 
 @app.get("/api/videos")
 def api_videos():
-    # Read the dynamic Google Drive library.
-    library = build_library()
-    # Return public metadata without exposing Drive IDs.
-    return {
-        "movies": [
-            {"key": item["key"], "name": item["name"], "size": item["size"]}
-            for item in library["movies"]
-        ],
-        "series": [
-            {
-                "key": show["key"],
-                "name": show["name"],
-                "episodes": [
-                    {"key": ep["key"], "name": ep["name"], "size": ep["size"]}
-                    for ep in show["episodes"]
-                ],
-            }
-            for show in library["series"]
-        ],
-    }
+    return serialize_public_library(build_library())
 
 
 @app.post("/api/refresh")
-def refresh_library():
-    # Force the server to rescan the Google Drive root folder immediately.
+def refresh_library(request: Request):
+    global last_manual_refresh
+    bypass = is_valid_admin_token(request)
+    now = time.time()
+    if not bypass:
+        with refresh_cooldown_lock:
+            elapsed = now - last_manual_refresh
+            if library_cache is not None and elapsed < REFRESH_COOLDOWN:
+                return {
+                    "ok": True,
+                    "throttled": True,
+                    "retry_after": max(1, int(math.ceil(REFRESH_COOLDOWN - elapsed))),
+                    "movies": len(library_cache["movies"]),
+                    "series": len(library_cache["series"]),
+                    "library": serialize_public_library(library_cache),
+                }
+            last_manual_refresh = now
     library = build_library(force=True)
-    # Report the newly discovered counts.
     return {
         "ok": True,
+        "throttled": False,
+        "retry_after": 0,
         "movies": len(library["movies"]),
         "series": len(library["series"]),
-        "episodes": sum(len(show["episodes"]) for show in library["series"]),
+        "library": serialize_public_library(library),
     }
 
 
 @app.post("/admin/clear-cache")
 def admin_clear_cache(request: Request):
-    # Refuse the endpoint entirely unless a secret token has been configured.
     if not CACHE_ADMIN_TOKEN:
         raise HTTPException(status_code=404, detail="Not found")
-    # Read the token from a custom HTTP header.
-    supplied = request.headers.get("X-Cache-Admin-Token", "")
-    # Reject missing or incorrect tokens.
-    if supplied != CACHE_ADMIN_TOKEN:
+    if not is_valid_admin_token(request):
         raise HTTPException(status_code=403, detail="Forbidden")
-    # Delete only video cache data and keep progress.db intact.
     clear_cache()
-    # Confirm successful cleanup.
-    return {"ok": True, "message": "Video cache cleared"}
+    return {"ok": True, "message": "Video and image cache cleared"}
+
+
+@app.post("/admin/refresh-metadata")
+def admin_refresh_metadata(request: Request):
+    if not CACHE_ADMIN_TOKEN:
+        raise HTTPException(status_code=404, detail="Not found")
+    if not is_valid_admin_token(request):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    build_library()
+    schedule_enrichment(force=True)
+    return {"ok": True, "message": "Metadata refresh scheduled"}
+
+
+@app.get("/api/progress")
+def list_progress(viewer_id: str = ""):
+    ensure_storage()
+    viewer_id = viewer_id.strip()[:128]
+    if not viewer_id:
+        return {"items": {}}
+    connection = db_connect()
+    try:
+        rows = connection.execute(
+            "SELECT video_key, position, duration, updated_at FROM progress "
+            "WHERE viewer_id=? ORDER BY updated_at DESC LIMIT 1000",
+            (viewer_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+    return {
+        "items": {
+            key: {
+                "position": pos,
+                "duration": dur,
+                "updated_at": updated,
+                "completed": bool(dur > 0 and pos == 0.0),
+            }
+            for key, pos, dur, updated in rows
+        }
+    }
 
 
 @app.get("/api/progress/{video_key}")
 def get_progress(video_key: str, viewer_id: str = ""):
-    # Validate that the video key currently exists.
+    ensure_storage()
     key, _ = get_video(video_key)
-    # Limit the browser-provided viewer ID to a safe length.
     viewer_id = viewer_id.strip()[:128]
-    # Return zero progress when the browser has no viewer identifier.
+    empty = {"position": 0, "duration": 0, "updated_at": 0, "completed": False}
     if not viewer_id:
-        return {"position": 0, "duration": 0}
-    # Open the persistent SQLite database.
-    connection = sqlite3.connect(DB_FILE, timeout=30)
+        return empty
+    connection = db_connect()
     try:
-        # Read the last saved playback position for this viewer and video.
         row = connection.execute(
-            "SELECT position, duration FROM progress WHERE viewer_id=? AND video_key=?",
+            "SELECT position, duration, updated_at FROM progress WHERE viewer_id=? AND video_key=?",
             (viewer_id, key),
         ).fetchone()
     finally:
-        # Always close the database connection.
         connection.close()
-    # Return empty progress when this viewer has never watched the video.
     if row is None:
-        return {"position": 0, "duration": 0}
-    # Return the stored playback position and duration.
-    return {"position": row[0], "duration": row[1]}
+        return empty
+    pos, dur, updated = row
+    return {"position": pos, "duration": dur, "updated_at": updated, "completed": bool(dur > 0 and pos == 0.0)}
 
 
 @app.post("/api/progress/{video_key}")
-async def save_progress(video_key: str, request: Request):
-    # Validate that the video key currently exists.
+def save_progress(video_key: str, payload: ProgressPayload):
+    ensure_storage()
     key, _ = get_video(video_key)
-    try:
-        # Parse the JSON body sent by the browser.
-        data = await request.json()
-    except Exception:
-        # Reject malformed progress requests.
-        raise HTTPException(status_code=400, detail="Invalid JSON")
-    # Read and limit the browser-specific viewer identifier.
-    viewer_id = str(data.get("viewer_id", "")).strip()[:128]
-    # A viewer identifier is required for progress storage.
+    viewer_id = str(payload.viewer_id or "").strip()[:128]
     if not viewer_id:
         raise HTTPException(status_code=400, detail="viewer_id is required")
-    try:
-        # Normalize playback position and duration to non-negative numbers.
-        position = max(0.0, float(data.get("position", 0)))
-        duration = max(0.0, float(data.get("duration", 0)))
-    except (TypeError, ValueError):
-        # Reject invalid numeric values.
+    if not math.isfinite(payload.position) or not math.isfinite(payload.duration):
         raise HTTPException(status_code=400, detail="Invalid position or duration")
-    # Treat a video within two seconds of its end as completed.
-    if duration > 0 and position >= max(duration - 2, 0):
+
+    position = max(0.0, float(payload.position))
+    duration = max(0.0, float(payload.duration))
+    completed = bool(payload.completed)
+    if completed or (duration > 0 and position >= max(duration - 2.0, 0.0)):
         position = 0.0
-    # Open the persistent SQLite database.
-    connection = sqlite3.connect(DB_FILE, timeout=30)
+        completed = duration > 0
+
+    updated_at = int(time.time())
+    connection = db_connect()
     try:
-        # Insert or update this viewer's progress for this video.
         connection.execute(
-            "INSERT INTO progress (viewer_id, video_key, position, duration, updated_at) "
-            "VALUES (?, ?, ?, ?, ?) "
+            "INSERT INTO progress (viewer_id, video_key, position, duration, updated_at) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(viewer_id, video_key) DO UPDATE SET "
             "position=excluded.position, duration=excluded.duration, updated_at=excluded.updated_at",
-            (viewer_id, key, position, duration, int(time.time())),
+            (viewer_id, key, position, duration, updated_at),
         )
-        # Persist the progress update.
         connection.commit()
     finally:
-        # Close the database connection.
         connection.close()
-    # Confirm success to the browser.
+    return {"ok": True, "position": position, "duration": duration, "updated_at": updated_at, "completed": completed}
+
+
+@app.delete("/api/progress/{video_key}")
+def delete_progress(video_key: str, viewer_id: str = ""):
+    ensure_storage()
+    key = video_key.strip().lower()[:64]
+    viewer_id = viewer_id.strip()[:128]
+    if not viewer_id:
+        raise HTTPException(status_code=400, detail="viewer_id is required")
+    connection = db_connect()
+    try:
+        connection.execute("DELETE FROM progress WHERE viewer_id=? AND video_key=?", (viewer_id, key))
+        connection.commit()
+    finally:
+        connection.close()
     return {"ok": True}
 
 
+@app.get("/api/subtitle/{sub_key}.vtt")
+def get_subtitle_vtt(sub_key: str):
+    vtt_text = fetch_subtitle_vtt(get_subtitle_meta(sub_key))
+    return Response(content=vtt_text, media_type="text/vtt; charset=utf-8", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/img/d/{img_key}")
+def drive_image(img_key: str, w: int = Query(default=480)):
+    ensure_storage()
+    key = img_key.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{24}", key):
+        raise HTTPException(status_code=404, detail="Image not found")
+    width = w if w in THUMB_WIDTHS else 480
+
+    info = build_library()["images_by_key"].get(key)
+    if info is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    filename = f"{key}.img" if info["kind"] == "file" else f"{key}_{width}.img"
+    path = IMAGE_CACHE_DIR / filename
+
+    cached = serve_cached_image(path) if path.exists() else None
+    if cached:
+        return cached
+    with get_chunk_lock("img", filename):
+        cached = serve_cached_image(path) if path.exists() else None
+        if cached:
+            return cached
+        return store_and_serve_image(path, download_drive_image(info, width))
+
+
+@app.get("/img/tmdb/{size}/{filename}")
+def tmdb_image(size: str, filename: str):
+    ensure_storage()
+    if size not in TMDB_IMAGE_SIZES or not re.fullmatch(r"[A-Za-z0-9_-]{4,80}\.(?:jpg|jpeg|png|webp)", filename):
+        raise HTTPException(status_code=404, detail="Image not found")
+    cache_name = f"tmdb_{size}_{filename}.img"
+    path = IMAGE_CACHE_DIR / cache_name
+    cached = serve_cached_image(path) if path.exists() else None
+    if cached:
+        return cached
+    with get_chunk_lock("img", cache_name):
+        cached = serve_cached_image(path) if path.exists() else None
+        if cached:
+            return cached
+        data, _ = fetch_limited(f"https://image.tmdb.org/t/p/{size}/{filename}")
+        if data is None:
+            raise HTTPException(status_code=502, detail="TMDB image download failed")
+        return store_and_serve_image(path, data)
+
+
 @app.get("/video/{video_key}")
-def stream_video(video_key: str, request: Request):
-    # Resolve the stable public key to the current Drive file.
+def stream_video(video_key: str, request: Request, download: int = Query(default=0)):
     _, video = get_video(video_key)
-    # Read current Drive metadata, using the metadata cache where possible.
     metadata = get_metadata(video["id"])
-    # Read the exact byte size required for Range handling.
     file_size = metadata["size"]
-    # Convert the browser Range header into concrete byte offsets.
-    start, end = parse_range(request.headers.get("range"), file_size)
-    # Return HTTP 206 when the browser explicitly requested a range.
-    status = 206 if request.headers.get("range") else 200
-    # Prefetch upcoming chunks in the background.
-    executor.submit(prefetch, video["id"], start // CHUNK_SIZE, file_size)
-    # Tell the browser that this endpoint supports byte ranges.
+    range_header = request.headers.get("range")
+    start, end = parse_range(range_header, file_size)
+    status = 206 if range_header else 200
+    if file_size > 0:
+        executor.submit(prefetch, video["id"], start // CHUNK_SIZE, file_size)
+
+    media_type = metadata.get("mimeType") or "video/mp4"
     headers = {
         "Accept-Ranges": "bytes",
-        "Content-Length": str(end - start + 1),
-        "Content-Type": metadata.get("mimeType", "video/mp4"),
+        "Content-Length": str(0 if file_size <= 0 else end - start + 1),
+        "Content-Type": media_type,
         "Cache-Control": "public, max-age=3600",
         "X-Accel-Buffering": "no",
     }
-    # Add the mandatory Content-Range header for HTTP 206.
-    if status == 206:
+    if download:
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(video['name'])}"
+    if status == 206 and file_size > 0:
         headers["Content-Range"] = "bytes %d-%d/%d" % (start, end, file_size)
-    # Stream only the requested byte range to the browser.
-    return StreamingResponse(
-        iter_range(video["id"], start, end, file_size),
-        status_code=status,
-        headers=headers,
-        media_type=metadata.get("mimeType", "video/mp4"),
-    )
+    return StreamingResponse(iter_range(video["id"], start, end, file_size), status_code=status, headers=headers, media_type=media_type)
 
 
 @app.head("/video/{video_key}")
 def head_video(video_key: str):
-    # Resolve the requested public video key.
     _, video = get_video(video_key)
-    # Read current Drive metadata.
     metadata = get_metadata(video["id"])
-    # Return only the headers required by a browser HEAD request.
     return Response(
         status_code=200,
         headers={
             "Accept-Ranges": "bytes",
             "Content-Length": str(metadata["size"]),
-            "Content-Type": metadata.get("mimeType", "video/mp4"),
+            "Content-Type": metadata.get("mimeType") or "video/mp4",
         },
     )
 
 
-# Escape arbitrary Drive names before inserting them into HTML.
-def safe_text(value):
-    # Convert the value to a string and HTML-escape it.
-    return html.escape(str(value), quote=True)
+@app.get("/title/{title_key}", response_class=HTMLResponse)
+def title_page(title_key: str):
+    try:
+        library = build_library()
+    except HTTPException as exc:
+        return not_found_page(exc.detail)
+    key = title_key.strip().lower()
+    entry = library["titles_by_key"].get(key)
+    if entry is None:
+        video = library["by_key"].get(key)
+        if video is not None and video.get("series_key"):
+            return RedirectResponse(url=f"/title/{video['series_key']}", status_code=302)
+        return not_found_page("Không tìm thấy phim này. Có thể tệp đã bị đổi tên hoặc xóa khỏi Google Drive.")
 
-
-# Create a simple dark player page that keeps the existing resume functionality.
-PAGE_TEMPLATE = """<!doctype html>
-<html lang="vi">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>__TITLE__</title>
-<style>
-body { font-family: Arial,sans-serif; background:#111; color:#eee; margin:0; padding:20px; }
-.wrap { max-width:1100px; margin:auto; }
-h1 { font-size:22px; margin:0 0 15px; }
-video { width:100%; max-height:75vh; background:#000; border-radius:8px; }
-.list { display:flex; gap:8px; flex-wrap:wrap; margin-top:15px; }
-.item { padding:9px 14px; background:#292929; color:#eee; text-decoration:none; border-radius:6px; }
-.active { background:#555; }
-.info { margin-top:10px; color:#aaa; font-size:14px; }
-.back { display:inline-block; margin-bottom:12px; color:#aaa; text-decoration:none; }
-</style>
-</head>
-<body>
-<div class="wrap">
-<a class="back" href="/">← Thư viện</a>
-<h1>__TITLE__</h1>
-<video id="player" controls playsinline preload="metadata"></video>
-<div class="list">__BUTTONS__</div>
-<div class="info" id="info">Đang tải vị trí xem...</div>
-</div>
-<script>
-const VIDEO_KEY = "__VIDEO_KEY__";
-const player = document.getElementById("player");
-const info = document.getElementById("info");
-const viewerStorageKey = "drive_stream_viewer_id";
-const positionStorageKey = "drive_stream_position_" + VIDEO_KEY;
-let viewerId = localStorage.getItem(viewerStorageKey);
-if (!viewerId) {
-    viewerId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
-    localStorage.setItem(viewerStorageKey, viewerId);
-}
-player.src = "/video/" + VIDEO_KEY;
-let lastSaved = 0;
-async function loadProgress() {
-    try {
-        const response = await fetch(
-            "/api/progress/" + VIDEO_KEY + "?viewer_id=" + encodeURIComponent(viewerId)
-        );
-        const data = await response.json();
-        const localPosition = parseFloat(localStorage.getItem(positionStorageKey) || "0");
-        const position = Math.max(Number(data.position || 0), localPosition);
-        player.addEventListener("loadedmetadata", function() {
-            if (position > 5 && position < player.duration - 5) {
-                player.currentTime = position;
-                info.textContent = "Tiếp tục từ " + formatTime(position);
-            } else {
-                info.textContent = "Video mới";
-            }
-        }, {once:true});
-    } catch (error) {
-        info.textContent = "Không lấy được vị trí xem cũ";
-    }
-}
-async function saveProgress(force) {
-    if (!Number.isFinite(player.currentTime)) return;
-    const position = player.currentTime;
-    const duration = Number.isFinite(player.duration) ? player.duration : 0;
-    localStorage.setItem(positionStorageKey, String(position));
-    const now = Date.now();
-    if (!force && now - lastSaved < 1500) return;
-    lastSaved = now;
-    const payload = JSON.stringify({viewer_id: viewerId, position: position, duration: duration});
-    try {
-        await fetch("/api/progress/" + VIDEO_KEY, {
-            method:"POST",
-            headers:{"Content-Type":"application/json"},
-            body:payload,
-            keepalive:true
-        });
-    } catch (error) {}
-}
-function formatTime(seconds) {
-    seconds = Math.floor(seconds);
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    const s = seconds % 60;
-    return (h ? h + ":" : "") + String(m).padStart(2,"0") + ":" + String(s).padStart(2,"0");
-}
-player.addEventListener("timeupdate", function() { saveProgress(false); });
-player.addEventListener("pause", function() { saveProgress(true); });
-player.addEventListener("ended", function() {
-    localStorage.removeItem(positionStorageKey);
-    fetch("/api/progress/" + VIDEO_KEY, {
-        method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({viewer_id:viewerId, position:0, duration:player.duration}),
-        keepalive:true
-    }).catch(function() {});
-});
-window.addEventListener("beforeunload", function() {
-    if (!Number.isFinite(player.currentTime)) return;
-    const payload = JSON.stringify({viewer_id:viewerId, position:player.currentTime || 0, duration:player.duration || 0});
-    navigator.sendBeacon(
-        "/api/progress/" + VIDEO_KEY,
-        new Blob([payload], {type:"application/json"})
-    );
-});
-loadProgress();
-</script>
-</body>
-</html>"""
+    title = public_title(entry)
+    context = {"title": title, "related": related_titles(library, key)}
+    return render_template(
+        "title.html",
+        {
+            "__PAGE_TITLE__": safe_text(f"{title['title']} | {SITE_NAME}"),
+            "__TITLE_CONTEXT_JSON__": safe_json_for_html(context),
+        },
+    )
 
 
 @app.get("/watch/{video_key}", response_class=HTMLResponse)
 def watch_page(video_key: str):
-    # Resolve the requested video from the dynamic Drive library.
-    key, video = get_video(video_key)
-    # Build the navigation list for episodes in the same series.
-    buttons = ""
-    if video.get("type") == "episode":
-        # Read the current library so the series episode list stays dynamic.
+    try:
+        key, video = get_video(video_key)
         library = build_library()
-        # Find the matching series by its stable Drive-derived ID.
-        current_series = next(
-            (show for show in library["series"] if show["id"] == video.get("series_id")),
-            None,
-        )
-        if current_series:
-            # Create a link for every episode in the current series.
-            buttons = "".join(
-                '<a class="item%s" href="/watch/%s">%s</a>'
-                % (
-                    " active" if episode["key"] == key else "",
-                    episode["key"],
-                    safe_text(episode["name"]),
-                )
-                for episode in current_series["episodes"]
-            )
-    # Standalone movies get no episode bar.
-    if not buttons:
-        buttons = '<a class="item active" href="/watch/%s">%s</a>' % (
-            key,
-            safe_text(video["name"]),
-        )
-    # Replace placeholders without using Python f-strings so JavaScript braces remain untouched.
-    page = PAGE_TEMPLATE.replace("__TITLE__", safe_text(video["name"]))
-    page = page.replace("__VIDEO_KEY__", key)
-    page = page.replace("__BUTTONS__", buttons)
-    # Return the finished player page.
-    return HTMLResponse(page)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return not_found_page("Không tìm thấy video này. Có thể tệp đã bị đổi tên hoặc xóa khỏi Google Drive.")
+        return not_found_page(exc.detail)
+
+    public = public_video(video)
+    prev_episode = next_episode = None
+    if video.get("type") == "episode":
+        title = public_title(library["titles_by_key"][video["series_key"]])
+        episodes = title["episodes"]
+        index = next((i for i, ep in enumerate(episodes) if ep["key"] == key), -1)
+        if index > 0:
+            prev_episode = episodes[index - 1]
+        if 0 <= index < len(episodes) - 1:
+            next_episode = episodes[index + 1]
+        page_title = f"{title['title']}: {video['title']}"
+    else:
+        title = public_title(library["titles_by_key"][key])
+        page_title = title["title"]
+
+    context = {"video": public, "title": title, "prev_episode": prev_episode, "next_episode": next_episode}
+    return render_template(
+        "watch.html",
+        {
+            "__PAGE_TITLE__": safe_text(f"{page_title} | {SITE_NAME}"),
+            "__WATCH_CONTEXT_JSON__": safe_json_for_html(context),
+        },
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    # Read the current Google Drive library so the page always reflects the latest structure.
-    library = build_library()
-    # Build the standalone-movie rows with searchable data attributes.
-    movie_items = "".join(
-        '<li class="movie-item" data-search="%s"><a href="/watch/%s">%s</a></li>'
-        % (
-            safe_text(item["name"]).lower(),
-            item["key"],
-            safe_text(item["name"]),
-        )
-        for item in library["movies"]
-    )
-    # Build collapsible series sections; every series starts closed to keep the page compact.
-    series_items = "".join(
-        '<li class="series-item" data-series-search="%s">'
-        '<details class="series-details" data-series-key="%s">'
-        '<summary><span class="series-name">%s</span><span class="episode-count">%d tập</span></summary>'
-        '<ul class="episode-list">%s</ul>'
-        '</details></li>'
-        % (
-            safe_text(show["name"]).lower(),
-            show["key"],
-            safe_text(show["name"]),
-            len(show["episodes"]),
-            "".join(
-                '<li class="episode-item" data-search="%s">'
-                '<a href="/watch/%s">%s</a></li>'
-                % (
-                    safe_text(episode["name"]).lower(),
-                    episode["key"],
-                    safe_text(episode["name"]),
-                )
-                for episode in show["episodes"]
-            ),
-        )
-        for show in library["series"]
-    )
-    # Return a responsive library page with search and persistent collapsible series folders.
-    return HTMLResponse(
-        """<!doctype html>
-<html lang="vi">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Thư viện video</title>
-<style>
-:root { color-scheme: dark; }
-* { box-sizing: border-box; }
-body { margin: 0; padding: 24px 16px; background: #101114; color: #f2f2f2; font-family: Arial, sans-serif; }
-.wrap { max-width: 950px; margin: 0 auto; }
-h1 { margin: 0 0 18px; font-size: 26px; }
-h2 { margin: 28px 0 12px; font-size: 20px; }
-ul { list-style: none; padding: 0; margin: 0; }
-a { color: #e9e9e9; text-decoration: none; }
-a:hover { text-decoration: underline; }
-.toolbar { display: flex; gap: 10px; margin-bottom: 18px; }
-.search { flex: 1; min-width: 0; padding: 12px 14px; border: 1px solid #333; border-radius: 9px; background: #1a1c21; color: #fff; font-size: 16px; outline: none; }
-.search:focus { border-color: #666; }
-.refresh { padding: 12px 15px; border: 1px solid #333; border-radius: 9px; background: #1a1c21; color: #fff; cursor: pointer; white-space: nowrap; }
-.refresh:disabled { opacity: .6; cursor: wait; }
-.section-note { color: #888; font-size: 13px; margin: -4px 0 12px; }
-.movie-item, .episode-item { padding: 9px 12px; border-bottom: 1px solid #22252b; }
-.movie-item:last-child, .episode-item:last-child { border-bottom: 0; }
-.series-item { margin-bottom: 8px; border: 1px solid #292c33; border-radius: 10px; overflow: hidden; background: #17191e; }
-.series-details summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 15px; cursor: pointer; list-style: none; user-select: none; }
-.series-details summary::-webkit-details-marker { display: none; }
-.series-details summary::before { content: "▶"; font-size: 11px; width: 14px; transition: transform .15s ease; }
-.series-details[open] summary::before { transform: rotate(90deg); }
-.series-name { flex: 1; font-weight: 600; }
-.episode-count { color: #8f949d; font-size: 13px; white-space: nowrap; }
-.episode-list { padding: 0 15px 8px 43px; background: #13151a; }
-.no-results { color: #8f949d; padding: 12px 2px; }
-.footer { margin-top: 28px; font-size: 13px; color: #777; }
-@media (max-width: 600px) {
-    body { padding: 18px 12px; }
-    .toolbar { flex-direction: column; }
-    .refresh { width: 100%; }
-    .episode-list { padding-left: 30px; }
-}
-</style>
-</head>
-<body>
-<div class="wrap">
-<h1>Thư viện video</h1>
-<div class="toolbar">
-    <input id="search" class="search" type="search" placeholder="🔎 Tìm phim hoặc tập..." autocomplete="off">
-    <button id="refresh" class="refresh" type="button">↻ Làm mới thư viện</button>
-</div>
-
-<h2>Phim lẻ</h2>
-<p class="section-note">Các video nằm trực tiếp trong thư mục Videos Streaming.</p>
-<ul id="movies">
-    __MOVIES__
-</ul>
-
-<h2>Phim bộ</h2>
-<p class="section-note">Bấm vào tên phim để mở hoặc đóng danh sách tập.</p>
-<ul id="series">
-    __SERIES__
-</ul>
-
-<div id="no-results" class="no-results" hidden>Không tìm thấy phim hoặc tập phù hợp.</div>
-<div class="footer"><a href="/health">Server health</a></div>
-</div>
-
-<script>
-// Keep the search box and folder state entirely in this browser.
-const search = document.getElementById("search");
-// Get the refresh button so its state can be changed during a refresh.
-const refreshButton = document.getElementById("refresh");
-// Get all standalone movie rows.
-const movieItems = Array.from(document.querySelectorAll(".movie-item"));
-// Get all series rows.
-const seriesItems = Array.from(document.querySelectorAll(".series-item"));
-// Get every collapsible series folder.
-const seriesDetails = Array.from(document.querySelectorAll(".series-details"));
-// Get the empty-search result message.
-const noResults = document.getElementById("no-results");
-// Use one localStorage key for all folder open/closed states.
-const folderStateKey = "drive_stream_series_open";
-
-// Read the previously saved folder state without failing if storage is unavailable.
-function loadFolderState() {
-    try {
-        return JSON.parse(localStorage.getItem(folderStateKey) || "{}");
-    } catch (error) {
-        return {};
-    }
-}
-
-// Save the current folder state so a page refresh keeps the same open folders.
-function saveFolderState() {
-    const state = {};
-    seriesDetails.forEach(function(details) {
-        state[details.dataset.seriesKey] = details.open;
-    });
-    try {
-        localStorage.setItem(folderStateKey, JSON.stringify(state));
-    } catch (error) {}
-}
-
-// Restore folders that were open during the previous visit.
-const savedFolderState = loadFolderState();
-seriesDetails.forEach(function(details) {
-    details.open = savedFolderState[details.dataset.seriesKey] === true;
-    details.addEventListener("toggle", saveFolderState);
-});
-
-// Normalize text so searching is case-insensitive and works naturally with Vietnamese text.
-function normalizeText(value) {
-    return value.toLocaleLowerCase("vi-VN").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-}
-
-// Filter movies, series and episodes whenever the user types in the search box.
-function applySearch() {
-    const query = normalizeText(search.value.trim());
-    let visibleCount = 0;
-
-    // Show or hide each standalone movie according to its filename.
-    movieItems.forEach(function(item) {
-        const match = !query || normalizeText(item.dataset.search || "").includes(query);
-        item.hidden = !match;
-        if (match) visibleCount += 1;
-    });
-
-    // Show a series when its name or at least one episode matches the search.
-    seriesItems.forEach(function(seriesItem) {
-        const details = seriesItem.querySelector(".series-details");
-        const seriesName = normalizeText(seriesItem.dataset.seriesSearch || "");
-        const episodes = Array.from(seriesItem.querySelectorAll(".episode-item"));
-        const seriesMatches = !query || seriesName.includes(query);
-        let episodeMatches = false;
-
-        episodes.forEach(function(episode) {
-            const match = !query || seriesMatches || normalizeText(episode.dataset.search || "").includes(query);
-            episode.hidden = !match;
-            if (match) episodeMatches = true;
-        });
-
-        const showSeries = !query || seriesMatches || episodeMatches;
-        seriesItem.hidden = !showSeries;
-        if (showSeries) visibleCount += 1;
-
-        // During a search, automatically open matching folders so the matching episodes are visible.
-        if (query && showSeries) {
-            details.open = true;
+    try:
+        payload = {"ok": True, "error": None, **serialize_public_library(build_library())}
+    except HTTPException as exc:
+        payload = {
+            "ok": False,
+            "error": exc.detail,
+            "site_name": SITE_NAME,
+            "refreshed_at": int(time.time()),
+            "tmdb_enabled": tmdb_enabled(),
+            "titles": [],
         }
-    });
-
-    // Tell the user when nothing matches the current search.
-    noResults.hidden = visibleCount !== 0;
-}
-
-// Apply filtering as soon as the user changes the search field.
-search.addEventListener("input", applySearch);
-
-// Refresh the Google Drive library and reload the page with the new contents.
-refreshButton.addEventListener("click", async function() {
-    refreshButton.disabled = true;
-    refreshButton.textContent = "Đang làm mới...";
-    try {
-        const response = await fetch("/api/refresh", {method: "POST"});
-        if (!response.ok) throw new Error("Refresh failed");
-        window.location.reload();
-    } catch (error) {
-        refreshButton.disabled = false;
-        refreshButton.textContent = "Lỗi - thử lại";
-    }
-});
-
-// Run the initial filter once so the page state is consistent immediately.
-applySearch();
-</script>
-</body>
-</html>"""
-        .replace("__MOVIES__", movie_items or '<li class="no-results">Chưa có phim lẻ.</li>')
-        .replace("__SERIES__", series_items or '<li class="no-results">Chưa có phim bộ.</li>')
-    )
+    return render_template("index.html", {"__INITIAL_LIBRARY_JSON__": safe_json_for_html(payload)})

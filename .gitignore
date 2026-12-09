@@ -1,0 +1,18 @@
+# Credentials & secrets
+service-account.json
+.env
+.env.*
+
+# Local persistent data & cache
+data/
+*.db
+*.db-shm
+*.db-wal
+*.tmp
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/

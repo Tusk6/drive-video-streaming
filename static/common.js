@@ -1,0 +1,892 @@
+/* Shared UI toolkit for every page: storage, progress sync, icons, art,
+   command palette, settings, shortcuts and toasts. Exposed as window.RN. */
+(function () {
+    "use strict";
+
+    const KEYS = {
+        viewer: "drive_stream_viewer_id",
+        watchlist: "drive_stream_watchlist",
+        progressPrefix: "drive_stream_progress_v2_",
+        legacyPrefix: "drive_stream_position_",
+        theater: "drive_stream_theater_mode",
+        speed: "drive_stream_playback_speed",
+        autonext: "drive_stream_autonext",
+        autoskip: "rn_autoskip_intro",
+        introPrefix: "rn_intro_",
+        volume: "rn_volume",
+        sort: "rn_catalog_sort",
+    };
+
+    /* Storage ------------------------------------------------------------ */
+    const store = {
+        get(key, fallback) {
+            try {
+                const value = localStorage.getItem(key);
+                return value === null ? fallback : value;
+            } catch (_err) {
+                return fallback;
+            }
+        },
+        set(key, value) {
+            try {
+                localStorage.setItem(key, value);
+            } catch (_err) {}
+        },
+        remove(key) {
+            try {
+                localStorage.removeItem(key);
+            } catch (_err) {}
+        },
+        json(key, fallback) {
+            try {
+                const raw = localStorage.getItem(key);
+                if (raw === null) return fallback;
+                const parsed = JSON.parse(raw);
+                return parsed === null || parsed === undefined ? fallback : parsed;
+            } catch (_err) {
+                return fallback;
+            }
+        },
+        setJson(key, value) {
+            store.set(key, JSON.stringify(value));
+        },
+    };
+
+    function makeId() {
+        if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+        return String(Date.now()) + "_" + Math.random().toString(36).slice(2);
+    }
+
+    function viewerId() {
+        let id = store.get(KEYS.viewer, "");
+        if (!id) {
+            id = makeId();
+            store.set(KEYS.viewer, id);
+        }
+        return id;
+    }
+
+    function setViewerId(id) {
+        store.set(KEYS.viewer, String(id).trim().slice(0, 128));
+    }
+
+    /* Formatting --------------------------------------------------------- */
+    const collator = new Intl.Collator("vi", { numeric: true, sensitivity: "base" });
+
+    function normalize(value) {
+        return String(value || "")
+            .toLocaleLowerCase("vi-VN")
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/đ/g, "d");
+    }
+
+    function formatBytes(bytes) {
+        let value = Number(bytes || 0);
+        if (!value || value <= 0) return "";
+        const units = ["B", "KB", "MB", "GB", "TB"];
+        let idx = 0;
+        while (value >= 1024 && idx < units.length - 1) {
+            value /= 1024;
+            idx += 1;
+        }
+        const digits = value >= 100 || idx <= 1 ? 0 : 1;
+        return value.toLocaleString("vi-VN", { maximumFractionDigits: digits }) + " " + units[idx];
+    }
+
+    function formatClock(seconds) {
+        const total = Math.max(0, Math.floor(Number(seconds || 0)));
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        return (h > 0 ? h + ":" : "") + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+    }
+
+    function formatDuration(seconds) {
+        const mins = Math.round(Number(seconds || 0) / 60);
+        if (!mins) return "";
+        if (mins < 60) return mins + " phút";
+        const h = Math.floor(mins / 60);
+        const r = mins % 60;
+        return h + " giờ" + (r ? " " + r + " phút" : "");
+    }
+
+    function formatRemaining(position, duration) {
+        if (!duration || duration <= position) return "";
+        return "Còn " + formatDuration(Math.max(60, duration - position));
+    }
+
+    function formatDate(iso) {
+        if (!iso) return "";
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return "";
+        return d.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" });
+    }
+
+    function daysSince(iso) {
+        const t = new Date(iso || 0).getTime();
+        if (!t) return Infinity;
+        return (Date.now() - t) / 86400000;
+    }
+
+    function isNew(iso) {
+        return daysSince(iso) <= 7;
+    }
+
+    /* DOM ---------------------------------------------------------------- */
+    function el(tag, props, children) {
+        const node = document.createElement(tag);
+        if (props) {
+            Object.keys(props).forEach(function (key) {
+                const value = props[key];
+                if (value === null || value === undefined || value === false) return;
+                if (key === "class") node.className = value;
+                else if (key === "text") node.textContent = value;
+                else if (key === "style") node.setAttribute("style", value);
+                else if (key === "dataset") Object.assign(node.dataset, value);
+                else if (key.slice(0, 2) === "on" && typeof value === "function") {
+                    node.addEventListener(key.slice(2), value);
+                } else if (value === true) node.setAttribute(key, "");
+                else node.setAttribute(key, String(value));
+            });
+        }
+        appendChildren(node, children);
+        return node;
+    }
+
+    function appendChildren(node, children) {
+        if (children === null || children === undefined) return;
+        (Array.isArray(children) ? children : [children]).forEach(function (child) {
+            if (child === null || child === undefined || child === false) return;
+            node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+        });
+    }
+
+    function clear(node) {
+        while (node && node.firstChild) node.removeChild(node.firstChild);
+    }
+
+    /* Icons -------------------------------------------------------------- */
+    const ICONS = {
+        play: { fill: true, d: ["M7 4.8v14.4a1 1 0 0 0 1.53.85l11.5-7.2a1 1 0 0 0 0-1.7L8.53 3.95A1 1 0 0 0 7 4.8z"] },
+        plus: { d: ["M12 5v14", "M5 12h14"] },
+        check: { d: ["M20 6 9 17l-5-5"] },
+        bookmark: { d: ["M6 3.5h12a1 1 0 0 1 1 1V21l-7-4.5L5 21V4.5a1 1 0 0 1 1-1z"] },
+        bookmarkFill: { fill: true, d: ["M6 3.5h12a1 1 0 0 1 1 1V21l-7-4.5L5 21V4.5a1 1 0 0 1 1-1z"] },
+        search: { d: ["M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z", "m20 20-4-4"] },
+        x: { d: ["M18 6 6 18", "M6 6l12 12"] },
+        chevronLeft: { d: ["m15 18-6-6 6-6"] },
+        chevronRight: { d: ["m9 18 6-6-6-6"] },
+        arrowLeft: { d: ["M19 12H5", "m12 19-7-7 7-7"] },
+        settings: { d: ["M3 7h11", "M18 7h3", "M16 5v4", "M3 17h4", "M11 17h10", "M9 15v4"] },
+        refresh: { d: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"] },
+        restart: { d: ["M3 12a9 9 0 1 0 2.64-6.36", "M3 3v6h6"] },
+        shuffle: { d: ["M16 3h5v5", "M4 20 21 3", "M21 16v5h-5", "M15 15l6 6", "M4 4l5 5"] },
+        info: { d: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 16v-5", "M12 8h.01"] },
+        star: { fill: true, d: ["M12 2.6l2.85 5.95 6.55.8-4.84 4.53 1.28 6.48L12 17.2l-5.84 3.16 1.28-6.48L2.6 9.35l6.55-.8z"] },
+        skip: { d: ["M5 5v14l9-7z", "M19 5v14"] },
+        prev: { d: ["M19 5v14l-9-7z", "M5 5v14"] },
+        pip: { d: ["M3 6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z", "M13 12h5v4h-5z"] },
+        theater: { d: ["M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"] },
+        download: { d: ["M12 4v11", "m7 10 5 5 5-5", "M5 20h14"] },
+        external: { d: ["M14 4h6v6", "M20 4l-9 9", "M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"] },
+        keyboard: { d: ["M3 7a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z", "M7 10h.01", "M11 10h.01", "M15 10h.01", "M8 14h8"] },
+        captions: { d: ["M3 7a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z", "M10.5 10.2a2.2 2.2 0 1 0 0 3.6", "M17 10.2a2.2 2.2 0 1 0 0 3.6"] },
+        flag: { d: ["M5 21V4", "M5 4h12l-2.5 4L17 12H5"] },
+        link: { d: ["M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1", "M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"] },
+        copy: { d: ["M9 9h11v11H9z", "M5 15H4V4h11v1"] },
+        trash: { d: ["M4 7h16", "M10 11v6", "M14 11v6", "M6 7l1 13h10l1-13", "M9 7V4h6v3"] },
+        list: { d: ["M9 6h12", "M9 12h12", "M9 18h12", "M4 6h.01", "M4 12h.01", "M4 18h.01"] },
+        enter: { d: ["M20 5v7a3 3 0 0 1-3 3H5", "m9 11-4 4 4 4"] },
+        updown: { d: ["m7 9 5-5 5 5", "m7 15 5 5 5-5"] },
+    };
+
+    function icon(name) {
+        const def = ICONS[name] || ICONS.info;
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("aria-hidden", "true");
+        svg.setAttribute("fill", def.fill ? "currentColor" : "none");
+        if (!def.fill) {
+            svg.setAttribute("stroke", "currentColor");
+            svg.setAttribute("stroke-width", "1.9");
+            svg.setAttribute("stroke-linecap", "round");
+            svg.setAttribute("stroke-linejoin", "round");
+        }
+        def.d.forEach(function (d) {
+            const path = document.createElementNS(ns, "path");
+            path.setAttribute("d", d);
+            svg.appendChild(path);
+        });
+        const wrap = document.createElement("i");
+        wrap.className = "i";
+        wrap.appendChild(svg);
+        return wrap;
+    }
+
+    function hydrateIcons(root) {
+        (root || document).querySelectorAll("[data-icon]").forEach(function (node) {
+            if (node.dataset.iconDone) return;
+            node.dataset.iconDone = "1";
+            const svg = icon(node.dataset.icon).firstChild;
+            node.classList.add("i");
+            node.appendChild(svg);
+        });
+    }
+
+    function setIcon(node, name) {
+        if (!node) return;
+        clear(node);
+        node.appendChild(icon(name).firstChild);
+    }
+
+    /* Art ---------------------------------------------------------------- */
+    function hashString(value) {
+        let h = 2166136261;
+        const s = String(value || "");
+        for (let i = 0; i < s.length; i += 1) {
+            h ^= s.charCodeAt(i);
+            h = Math.imul(h, 16777619);
+        }
+        return h >>> 0;
+    }
+
+    function hues(seed) {
+        const h = hashString(seed);
+        const h1 = h % 360;
+        const h2 = (h1 + 30 + ((h >>> 9) % 90)) % 360;
+        return { h1: h1, h2: h2 };
+    }
+
+    function placeholder(title, opts) {
+        const options = opts || {};
+        const hue = hues(title);
+        return el("div", {
+            class: "art-fallback" + (options.landscape ? " is-landscape" : ""),
+            style: "--h1:" + hue.h1 + ";--h2:" + hue.h2,
+            "aria-hidden": "true",
+        }, [
+            el("span", { class: "art-fallback-title", text: title || "" }),
+            options.sub ? el("span", { class: "art-fallback-sub", text: options.sub }) : null,
+        ]);
+    }
+
+    function art(src, title, opts) {
+        const options = opts || {};
+        if (!src) return placeholder(title, options);
+        const img = el("img", {
+            class: "art-img",
+            src: src,
+            alt: options.alt || "",
+            loading: options.eager ? "eager" : "lazy",
+            decoding: "async",
+        });
+        img.addEventListener("error", function () {
+            if (img.parentNode) img.replaceWith(placeholder(title, options));
+        }, { once: true });
+        return img;
+    }
+
+    /* Progress ------------------------------------------------------------ */
+    function readLocalProgress(key) {
+        const v2 = store.json(KEYS.progressPrefix + key, null);
+        if (v2 && typeof v2 === "object") {
+            return {
+                position: Number(v2.position || 0),
+                duration: Number(v2.duration || 0),
+                updated_at: Number(v2.updated_at || 0),
+                completed: Boolean(v2.completed),
+            };
+        }
+        const legacy = parseFloat(store.get(KEYS.legacyPrefix + key, "0"));
+        if (Number.isFinite(legacy) && legacy > 0) {
+            return { position: legacy, duration: 0, updated_at: 1, completed: false };
+        }
+        return null;
+    }
+
+    function writeLocalProgress(key, record) {
+        const clean = {
+            position: Number(record.position || 0),
+            duration: Number(record.duration || 0),
+            completed: Boolean(record.completed),
+            updated_at: Number(record.updated_at || Math.floor(Date.now() / 1000)),
+        };
+        store.setJson(KEYS.progressPrefix + key, clean);
+        store.remove(KEYS.legacyPrefix + key);
+        return clean;
+    }
+
+    function localProgressMap(keys) {
+        const map = {};
+        (keys || []).forEach(function (key) {
+            const local = readLocalProgress(key);
+            if (local) map[key] = local;
+        });
+        return map;
+    }
+
+    async function syncProgress(keys, baseMap) {
+        const map = Object.assign({}, baseMap || localProgressMap(keys));
+        try {
+            const res = await fetch("/api/progress?viewer_id=" + encodeURIComponent(viewerId()));
+            if (!res.ok) return map;
+            const data = await res.json();
+            const items = (data && data.items) || {};
+            Object.keys(items).forEach(function (key) {
+                const srv = items[key];
+                const cur = map[key];
+                if (!cur || Number(srv.updated_at || 0) >= Number(cur.updated_at || 0)) {
+                    map[key] = {
+                        position: Number(srv.position || 0),
+                        duration: Number(srv.duration || 0),
+                        updated_at: Number(srv.updated_at || 0),
+                        completed: Boolean(srv.completed),
+                    };
+                }
+            });
+        } catch (_err) {}
+        return map;
+    }
+
+    async function removeProgress(key) {
+        store.remove(KEYS.progressPrefix + key);
+        store.remove(KEYS.legacyPrefix + key);
+        try {
+            await fetch(
+                "/api/progress/" + encodeURIComponent(key) + "?viewer_id=" + encodeURIComponent(viewerId()),
+                { method: "DELETE" }
+            );
+        } catch (_err) {}
+    }
+
+    function progressState(map, key) {
+        const p = map && map[key];
+        if (!p) return { status: "new", percent: 0, position: 0, duration: 0, updated_at: 0 };
+        if (p.completed || (p.duration > 0 && p.position === 0 && p.updated_at > 1)) {
+            return { status: "done", percent: 100, position: 0, duration: p.duration, updated_at: p.updated_at };
+        }
+        if (p.position > 5) {
+            const pct = p.duration > 0 ? Math.min(98, Math.max(3, Math.round((p.position / p.duration) * 100))) : 20;
+            return { status: "watching", percent: pct, position: p.position, duration: p.duration, updated_at: p.updated_at || 1 };
+        }
+        return { status: "new", percent: 0, position: 0, duration: p.duration || 0, updated_at: p.updated_at || 0 };
+    }
+
+    function titleVideoKeys(title) {
+        if (title.kind === "series") return (title.episodes || []).map(function (ep) { return ep.key; });
+        return [title.key];
+    }
+
+    /* Summarise viewing state for a movie or a series. */
+    function titleProgress(title, map) {
+        if (title.kind !== "series") {
+            const st = progressState(map, title.key);
+            return {
+                kind: "movie",
+                state: st,
+                done: st.status === "done" ? 1 : 0,
+                total: 1,
+                next: title,
+                nextIndex: 0,
+                nextState: st,
+                started: st.updated_at > 0,
+                updated_at: st.updated_at,
+            };
+        }
+        const episodes = title.episodes || [];
+        let resume = null;
+        let resumeIdx = -1;
+        let resumeTime = -1;
+        let lastDoneIdx = -1;
+        let lastDoneTime = -1;
+        let done = 0;
+        let updated = 0;
+        episodes.forEach(function (ep, i) {
+            const st = progressState(map, ep.key);
+            if (st.status === "done") {
+                done += 1;
+                if (st.updated_at >= lastDoneTime) {
+                    lastDoneTime = st.updated_at;
+                    lastDoneIdx = i;
+                }
+            }
+            if (st.status === "watching" && st.updated_at > resumeTime) {
+                resumeTime = st.updated_at;
+                resume = ep;
+                resumeIdx = i;
+            }
+            updated = Math.max(updated, st.updated_at || 0);
+        });
+        let nextIdx = 0;
+        if (resume && resumeTime >= lastDoneTime) nextIdx = resumeIdx;
+        else if (lastDoneIdx >= 0 && lastDoneIdx < episodes.length - 1) nextIdx = lastDoneIdx + 1;
+        else if (resume) nextIdx = resumeIdx;
+        const next = episodes[nextIdx] || null;
+        return {
+            kind: "series",
+            done: done,
+            total: episodes.length,
+            next: next,
+            nextIndex: nextIdx,
+            nextState: next ? progressState(map, next.key) : null,
+            started: updated > 0,
+            updated_at: updated,
+        };
+    }
+
+    function episodeLabel(ep, index) {
+        const n = ep && ep.ep_number ? ep.ep_number : (index || 0) + 1;
+        return "Tập " + n;
+    }
+
+    function episodeName(ep) {
+        const title = String((ep && ep.title) || "").trim();
+        const folded = normalize(title).replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+        if (!folded) return "";
+        if (/^(tap|ep|episode|e|phan)?\s*\d+$/.test(folded)) return "";
+        return title;
+    }
+
+    function playAction(title, map) {
+        const tp = titleProgress(title, map);
+        if (tp.kind === "movie") {
+            if (tp.state.status === "watching") {
+                return { href: "/watch/" + title.key, label: "Xem tiếp", detail: "từ " + formatClock(tp.state.position), tp: tp };
+            }
+            if (tp.state.status === "done") return { href: "/watch/" + title.key, label: "Xem lại", detail: "", tp: tp };
+            return { href: "/watch/" + title.key, label: "Phát phim", detail: "", tp: tp };
+        }
+        if (!tp.next) return { href: "/title/" + title.key, label: "Xem chi tiết", detail: "", tp: tp };
+        const label = episodeLabel(tp.next, tp.nextIndex);
+        const season = tp.next.season ? tp.next.season + ", " : "";
+        if (tp.nextState && tp.nextState.status === "watching") {
+            return { href: "/watch/" + tp.next.key, label: "Xem tiếp " + label, detail: season, tp: tp };
+        }
+        return { href: "/watch/" + tp.next.key, label: (tp.started ? "Phát " : "Bắt đầu ") + label, detail: season, tp: tp };
+    }
+
+    /* Watchlist ------------------------------------------------------------ */
+    function isSaved(key) {
+        return Boolean(store.json(KEYS.watchlist, {})[key]);
+    }
+
+    function toggleSaved(key) {
+        const map = store.json(KEYS.watchlist, {});
+        if (map[key]) delete map[key];
+        else map[key] = Date.now();
+        store.setJson(KEYS.watchlist, map);
+        return Boolean(map[key]);
+    }
+
+    function savedMap() {
+        return store.json(KEYS.watchlist, {});
+    }
+
+    /* Toast ---------------------------------------------------------------- */
+    let toastTimer = null;
+    function toast(message) {
+        let node = document.getElementById("rn-toast");
+        if (!node) {
+            node = el("div", { id: "rn-toast", class: "toast", role: "status", "aria-live": "polite" });
+            document.body.appendChild(node);
+        }
+        node.textContent = message;
+        node.hidden = false;
+        node.style.animation = "none";
+        void node.offsetWidth;
+        node.style.animation = "";
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+            node.hidden = true;
+        }, 2600);
+    }
+
+    async function copyText(text) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch (_err) {
+            const ta = el("textarea", { style: "position:fixed;opacity:0" });
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            let ok = false;
+            try {
+                ok = document.execCommand("copy");
+            } catch (_e) {}
+            ta.remove();
+            return ok;
+        }
+    }
+
+    /* Overlays ------------------------------------------------------------- */
+    const overlayStack = [];
+
+    function openOverlay(node, onClose) {
+        document.body.appendChild(node);
+        const entry = { node: node, onClose: onClose, lastFocus: document.activeElement };
+        overlayStack.push(entry);
+        node.addEventListener("mousedown", function (e) {
+            if (e.target === node) closeOverlay(node);
+        });
+        return entry;
+    }
+
+    function closeOverlay(node) {
+        const idx = overlayStack.findIndex(function (e) { return e.node === node; });
+        if (idx === -1) return;
+        const entry = overlayStack.splice(idx, 1)[0];
+        entry.node.remove();
+        if (entry.onClose) entry.onClose();
+        if (entry.lastFocus && entry.lastFocus.focus) entry.lastFocus.focus();
+    }
+
+    function closeTopOverlay() {
+        const top = overlayStack[overlayStack.length - 1];
+        if (top) {
+            closeOverlay(top.node);
+            return true;
+        }
+        return false;
+    }
+
+    function dialog(titleText, bodyChildren) {
+        const closeBtn = el("button", { class: "icon-btn", type: "button", "aria-label": "Đóng" }, icon("x"));
+        const overlay = el("div", { class: "overlay is-center" }, el("div", {
+            class: "dialog", role: "dialog", "aria-modal": "true", "aria-label": titleText,
+        }, [
+            el("div", { class: "dialog-head" }, [el("h2", { class: "dialog-title", text: titleText }), closeBtn]),
+            el("div", { class: "dialog-body" }, bodyChildren),
+        ]));
+        closeBtn.addEventListener("click", function () { closeOverlay(overlay); });
+        openOverlay(overlay);
+        closeBtn.focus();
+        return overlay;
+    }
+
+    /* Shortcuts ------------------------------------------------------------ */
+    const DEFAULT_SHORTCUTS = [
+        ["Tìm phim, tập", ["Ctrl K", "/"]],
+        ["Mở bảng phím tắt", ["?"]],
+        ["Đóng hộp thoại", ["Esc"]],
+    ];
+    let pageShortcuts = [];
+
+    function openShortcuts() {
+        const rows = DEFAULT_SHORTCUTS.concat(pageShortcuts).map(function (row) {
+            return el("li", null, [
+                el("span", { text: row[0] }),
+                el("span", null, row[1].map(function (k) { return el("kbd", { text: k }); })),
+            ]);
+        });
+        dialog("Phím tắt", el("ul", { class: "shortcut-list" }, rows));
+    }
+
+    /* Settings -------------------------------------------------------------- */
+    function switchRow(label, hint, key, defaultOn) {
+        const on = store.get(key, defaultOn ? "1" : "0") !== "0";
+        const btn = el("button", { class: "switch", type: "button", role: "switch", "aria-checked": on ? "true" : "false", "aria-label": label });
+        btn.addEventListener("click", function () {
+            const next = btn.getAttribute("aria-checked") !== "true";
+            btn.setAttribute("aria-checked", next ? "true" : "false");
+            store.set(key, next ? "1" : "0");
+            document.dispatchEvent(new CustomEvent("rn:settings"));
+        });
+        return el("div", { class: "toggle-row" }, [el("div", null, [label, el("small", { text: hint })]), btn]);
+    }
+
+    function openSettings() {
+        const codeField = el("input", { class: "field", readonly: true, value: viewerId(), "aria-label": "Mã đồng bộ của thiết bị này" });
+        const copyBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button" }, [icon("copy"), "Sao chép"]);
+        copyBtn.addEventListener("click", async function () {
+            if (await copyText(viewerId())) toast("Đã sao chép mã đồng bộ");
+        });
+        const pasteField = el("input", { class: "field", placeholder: "Dán mã từ thiết bị khác", "aria-label": "Mã đồng bộ từ thiết bị khác" });
+        const applyBtn = el("button", { class: "btn btn-primary btn-sm", type: "button", text: "Dùng mã này" });
+        applyBtn.addEventListener("click", function () {
+            const value = pasteField.value.trim();
+            if (value.length < 8) {
+                toast("Mã đồng bộ cần ít nhất 8 ký tự");
+                return;
+            }
+            setViewerId(value);
+            toast("Đã liên kết. Đang tải lại lịch sử xem...");
+            setTimeout(function () { window.location.reload(); }, 700);
+        });
+        const clearBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button" }, [icon("trash"), "Xóa lịch sử trên thiết bị này"]);
+        clearBtn.addEventListener("click", function () {
+            const toRemove = [];
+            try {
+                for (let i = 0; i < localStorage.length; i += 1) {
+                    const k = localStorage.key(i);
+                    if (k && (k.indexOf(KEYS.progressPrefix) === 0 || k.indexOf(KEYS.legacyPrefix) === 0)) toRemove.push(k);
+                }
+            } catch (_err) {}
+            toRemove.forEach(store.remove);
+            toast("Đã xóa " + toRemove.length + " mục lịch sử cục bộ");
+        });
+
+        dialog("Cài đặt", [
+            el("section", { class: "dialog-section" }, [
+                el("h3", { text: "Đồng bộ giữa các thiết bị" }),
+                el("p", { text: "Lịch sử xem được lưu trên máy chủ theo mã này. Dán cùng một mã trên điện thoại, máy tính bảng hay TV để xem tiếp liền mạch." }),
+                el("div", { class: "field-row" }, [codeField, copyBtn]),
+                el("div", { class: "field-row" }, [pasteField, applyBtn]),
+            ]),
+            el("section", { class: "dialog-section" }, [
+                el("h3", { text: "Phát lại" }),
+                switchRow("Tự chuyển sang tập tiếp theo", "Đếm ngược 8 giây khi hết tập", KEYS.autonext, true),
+                switchRow("Tự bỏ qua đoạn mở đầu", "Chỉ áp dụng cho phim đã đặt mốc intro", KEYS.autoskip, false),
+            ]),
+            el("section", { class: "dialog-section" }, [
+                el("h3", { text: "Dữ liệu trên thiết bị" }),
+                el("div", { class: "field-row" }, clearBtn),
+            ]),
+        ]);
+    }
+
+    /* Command palette ------------------------------------------------------- */
+    let libraryPromise = null;
+
+    function getLibrary() {
+        if (window.__RN_LIBRARY__) return Promise.resolve(window.__RN_LIBRARY__);
+        if (!libraryPromise) {
+            libraryPromise = fetch("/api/videos")
+                .then(function (res) { return res.ok ? res.json() : { titles: [] }; })
+                .catch(function () { return { titles: [] }; });
+        }
+        return libraryPromise;
+    }
+
+    function buildSearchIndex(library) {
+        const items = [];
+        (library.titles || []).forEach(function (t) {
+            items.push({
+                kind: "title",
+                href: "/title/" + t.key,
+                name: t.title,
+                sub: [t.kind === "series" ? "Phim bộ, " + t.episode_count + " tập" : "Phim lẻ", t.year].filter(Boolean).join(", "),
+                image: t.poster,
+                fallback: t.title,
+                hay: normalize([t.title, t.alt_title, t.name, (t.genres || []).join(" "), t.year].join(" ")),
+                modified: t.modified_time || "",
+            });
+            if (t.kind === "series") {
+                (t.episodes || []).forEach(function (ep, i) {
+                    const label = episodeLabel(ep, i);
+                    const name = episodeName(ep);
+                    items.push({
+                        kind: "episode",
+                        href: "/watch/" + ep.key,
+                        name: label + (name ? ": " + name : ""),
+                        sub: t.title + (ep.season ? ", " + ep.season : ""),
+                        image: ep.thumb || t.backdrop,
+                        fallback: t.title,
+                        hay: normalize([t.title, ep.name, ep.title, label, ep.season].join(" ")),
+                        modified: ep.modified_time || "",
+                    });
+                });
+            }
+        });
+        return items;
+    }
+
+    function openPalette() {
+        if (document.querySelector(".palette")) return;
+        const input = el("input", {
+            class: "palette-input", type: "search", placeholder: "Tìm phim, tên tập, thể loại...",
+            autocomplete: "off", spellcheck: "false", "aria-label": "Tìm kiếm",
+        });
+        const results = el("div", { class: "palette-results", role: "listbox" });
+        const overlay = el("div", { class: "overlay" }, el("div", { class: "palette", role: "dialog", "aria-modal": "true", "aria-label": "Tìm kiếm" }, [
+            el("div", { class: "palette-input-row" }, [icon("search"), input, el("kbd", { text: "Esc" })]),
+            results,
+            el("div", { class: "palette-foot" }, [
+                el("span", null, [el("kbd", { text: "↑↓" }), "chọn"]),
+                el("span", null, [el("kbd", { text: "Enter" }), "mở"]),
+            ]),
+        ]));
+        openOverlay(overlay);
+        input.focus();
+
+        let index = [];
+        let visible = [];
+        let active = 0;
+
+        function setActive(i) {
+            const nodes = results.querySelectorAll(".palette-item");
+            if (!nodes.length) return;
+            active = (i + nodes.length) % nodes.length;
+            nodes.forEach(function (n, j) {
+                n.classList.toggle("is-active", j === active);
+                n.setAttribute("aria-selected", j === active ? "true" : "false");
+            });
+            nodes[active].scrollIntoView({ block: "nearest" });
+        }
+
+        function render() {
+            const q = normalize(input.value.trim());
+            clear(results);
+            let titles;
+            let episodes;
+            if (!q) {
+                titles = index.filter(function (it) { return it.kind === "title"; })
+                    .sort(function (a, b) { return String(b.modified).localeCompare(String(a.modified)); })
+                    .slice(0, 6);
+                episodes = [];
+            } else {
+                const terms = q.split(/\s+/);
+                const match = function (it) { return terms.every(function (t) { return it.hay.indexOf(t) !== -1; }); };
+                titles = index.filter(function (it) { return it.kind === "title" && match(it); }).slice(0, 8);
+                episodes = index.filter(function (it) { return it.kind === "episode" && match(it); }).slice(0, 8);
+            }
+            visible = titles.concat(episodes);
+            if (!visible.length) {
+                results.appendChild(el("div", { class: "palette-empty", text: q ? "Không có phim hay tập nào khớp với \u201c" + input.value.trim() + "\u201d." : "Thư viện đang trống." }));
+                return;
+            }
+            const group = function (label, list) {
+                if (!list.length) return;
+                results.appendChild(el("div", { class: "palette-group", text: label }));
+                list.forEach(function (it) {
+                    const thumb = el("div", { class: "palette-thumb" + (it.kind === "episode" ? " is-wide" : "") },
+                        art(it.image, it.fallback, { landscape: it.kind === "episode" }));
+                    results.appendChild(el("a", { class: "palette-item", href: it.href, role: "option" }, [
+                        thumb,
+                        el("div", { class: "palette-text" }, [
+                            el("div", { class: "palette-name", text: it.name }),
+                            el("div", { class: "palette-sub", text: it.sub }),
+                        ]),
+                    ]));
+                });
+            };
+            group(q ? "Phim" : "Mới cập nhật", titles);
+            group("Tập phim", episodes);
+            setActive(0);
+        }
+
+        input.addEventListener("input", render);
+        input.addEventListener("keydown", function (e) {
+            if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setActive(active + 1);
+            } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setActive(active - 1);
+            } else if (e.key === "Enter") {
+                const node = results.querySelectorAll(".palette-item")[active];
+                if (node) window.location.href = node.getAttribute("href");
+            }
+        });
+
+        results.appendChild(el("div", { class: "palette-empty", text: "Đang tải thư viện..." }));
+        getLibrary().then(function (lib) {
+            index = buildSearchIndex(lib);
+            render();
+        });
+    }
+
+    /* Page chrome ----------------------------------------------------------- */
+    function initChrome(options) {
+        const opts = options || {};
+        pageShortcuts = opts.shortcuts || [];
+        hydrateIcons(document);
+
+        const nav = document.getElementById("topnav");
+        if (nav) {
+            const update = function () {
+                nav.classList.toggle("is-solid", window.scrollY > 24 || Boolean(opts.solidNav));
+            };
+            update();
+            window.addEventListener("scroll", update, { passive: true });
+        }
+
+        document.addEventListener("click", function (e) {
+            const trigger = e.target.closest("[data-action]");
+            if (!trigger) return;
+            const action = trigger.dataset.action;
+            if (action === "palette") {
+                e.preventDefault();
+                openPalette();
+            } else if (action === "settings") {
+                e.preventDefault();
+                openSettings();
+            } else if (action === "shortcuts") {
+                e.preventDefault();
+                openShortcuts();
+            }
+        });
+
+        document.addEventListener("keydown", function (e) {
+            const tag = (e.target && e.target.tagName) || "";
+            const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable);
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+                e.preventDefault();
+                openPalette();
+                return;
+            }
+            if (e.key === "Escape" && closeTopOverlay()) {
+                e.preventDefault();
+                return;
+            }
+            if (typing || e.ctrlKey || e.metaKey || e.altKey || overlayStack.length) return;
+            if (e.key === "/") {
+                e.preventDefault();
+                openPalette();
+            } else if (e.key === "?") {
+                e.preventDefault();
+                openShortcuts();
+            }
+        });
+    }
+
+    function hasOpenOverlay() {
+        return overlayStack.length > 0;
+    }
+
+    window.RN = {
+        KEYS: KEYS,
+        store: store,
+        viewerId: viewerId,
+        collator: collator,
+        normalize: normalize,
+        formatBytes: formatBytes,
+        formatClock: formatClock,
+        formatDuration: formatDuration,
+        formatRemaining: formatRemaining,
+        formatDate: formatDate,
+        isNew: isNew,
+        el: el,
+        clear: clear,
+        icon: icon,
+        setIcon: setIcon,
+        hydrateIcons: hydrateIcons,
+        hues: hues,
+        art: art,
+        placeholder: placeholder,
+        readLocalProgress: readLocalProgress,
+        writeLocalProgress: writeLocalProgress,
+        localProgressMap: localProgressMap,
+        syncProgress: syncProgress,
+        removeProgress: removeProgress,
+        progressState: progressState,
+        titleVideoKeys: titleVideoKeys,
+        titleProgress: titleProgress,
+        episodeLabel: episodeLabel,
+        episodeName: episodeName,
+        playAction: playAction,
+        isSaved: isSaved,
+        toggleSaved: toggleSaved,
+        savedMap: savedMap,
+        toast: toast,
+        copyText: copyText,
+        dialog: dialog,
+        openPalette: openPalette,
+        openSettings: openSettings,
+        openShortcuts: openShortcuts,
+        hasOpenOverlay: hasOpenOverlay,
+        initChrome: initChrome,
+    };
+})();
