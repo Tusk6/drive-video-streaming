@@ -1,83 +1,96 @@
 (function () {
     "use strict";
 
-    const VIEWER_KEY = "drive_stream_viewer_id";
-    const WATCHLIST_KEY = "drive_stream_watchlist";
-    const THEATER_KEY = "drive_stream_theater_mode";
-    const SPEED_KEY = "drive_stream_playback_speed";
-    const AUTONEXT_KEY = "drive_stream_autonext";
-    const PROGRESS_V2_PREFIX = "drive_stream_progress_v2_";
-    const LEGACY_POS_PREFIX = "drive_stream_position_";
+    const RN = window.RN;
+    const el = RN.el;
+    const clear = RN.clear;
 
-    function safeGetStorage(key, fallback) {
-        try {
-            const raw = localStorage.getItem(key);
-            return raw === null ? fallback : raw;
-        } catch (_err) {
-            return fallback;
-        }
-    }
+    const SUB_SIZE_KEY = "rn_subtitle_size";
+    const ctx = JSON.parse(document.getElementById("watch-context").textContent || "{}");
+    const video = ctx.video || {};
+    const title = ctx.title || {};
+    const prevEpisode = ctx.prev_episode || null;
+    const nextEpisode = ctx.next_episode || null;
+    const VIDEO_KEY = video.key;
+    const isSeries = title.kind === "series";
+    const episodes = isSeries ? (title.episodes || []) : [];
 
-    function safeSetStorage(key, value) {
-        try {
-            localStorage.setItem(key, value);
-        } catch (_err) {}
-    }
+    const player = document.getElementById("player");
+    const stageHud = document.getElementById("stage-hud");
+    const skipIntroBtn = document.getElementById("skip-intro-btn");
+    const upnextCard = document.getElementById("upnext-card");
+    const upnextThumb = document.getElementById("upnext-thumb");
+    const upnextCount = document.getElementById("upnext-count");
+    const upnextTitle = document.getElementById("upnext-title");
+    const upnextGo = document.getElementById("upnext-go");
+    const upnextStay = document.getElementById("upnext-stay");
+    const upnextBarFill = document.getElementById("upnext-bar-fill");
 
-    function safeRemoveStorage(key) {
-        try {
-            localStorage.removeItem(key);
-        } catch (_err) {}
-    }
+    const watchBack = document.getElementById("watch-back");
+    const watchBackLabel = document.getElementById("watch-back-label");
+    const theaterBtn = document.getElementById("theater-btn");
+    const watchLayout = document.getElementById("watch-layout");
+    const watchSide = document.getElementById("watch-side");
+    const sideSeriesTitle = document.getElementById("side-series-title");
+    const sideSummary = document.getElementById("side-summary");
+    const sideSeason = document.getElementById("side-season");
+    const sideFilter = document.getElementById("side-filter");
+    const sideList = document.getElementById("side-list");
 
-    function getOrCreateViewerId() {
-        let id = safeGetStorage(VIEWER_KEY, "");
-        if (!id) {
-            id = (window.crypto && crypto.randomUUID)
-                ? crypto.randomUUID()
-                : String(Date.now()) + "_" + Math.random().toString(36).slice(2);
-            safeSetStorage(VIEWER_KEY, id);
-        }
-        return id;
-    }
+    const deckSeries = document.getElementById("deck-series");
+    const deckTitle = document.getElementById("deck-title");
+    const deckMeta = document.getElementById("deck-meta");
+    const progressStatus = document.getElementById("progress-status");
+    const prevEpBtn = document.getElementById("prev-ep-btn");
+    const nextEpBtn = document.getElementById("next-ep-btn");
 
-    function loadJsonMap(key) {
-        try {
-            const parsed = JSON.parse(safeGetStorage(key, "{}"));
-            return parsed && typeof parsed === "object" ? parsed : {};
-        } catch (_err) {
-            return {};
-        }
-    }
+    const speedSelect = document.getElementById("speed-select");
+    const sleepSelect = document.getElementById("sleep-select");
+    const sleepPill = document.getElementById("sleep-pill");
+    const sleepPillText = document.getElementById("sleep-pill-text");
+    const localSubInput = document.getElementById("local-sub-input");
+    const localSubBtn = document.getElementById("local-sub-btn");
+    const subTuneBtn = document.getElementById("sub-tune-btn");
+    const subPanel = document.getElementById("sub-panel");
+    const subEarlierBtn = document.getElementById("sub-earlier-btn");
+    const subLaterBtn = document.getElementById("sub-later-btn");
+    const subOffsetReset = document.getElementById("sub-offset-reset");
+    const subOffsetLabel = document.getElementById("sub-offset-label");
+    const markIntroBtn = document.getElementById("mark-intro-btn");
+    const markIntroLabel = document.getElementById("mark-intro-label");
+    const restartBtn = document.getElementById("restart-btn");
+    const shareTimeBtn = document.getElementById("share-time-btn");
+    const pipBtn = document.getElementById("pip-btn");
+    const saveBtn = document.getElementById("save-btn");
+    const saveIcon = document.getElementById("save-icon");
+    const saveLabel = document.getElementById("save-label");
+    const externalBtn = document.getElementById("external-btn");
+    const externalPanel = document.getElementById("external-panel");
+    const externalNote = document.getElementById("external-note");
+    const streamUrlInput = document.getElementById("stream-url-input");
+    const copyStreamBtn = document.getElementById("copy-stream-btn");
+    const openVlcBtn = document.getElementById("open-vlc-btn");
+    const downloadBtn = document.getElementById("download-btn");
 
-    function normalizeSearch(value) {
-        return String(value || "")
-            .toLocaleLowerCase("vi-VN")
-            .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "")
-            .replace(/đ/g, "d");
-    }
+    let hudTimer = null;
+    let upnextTimer = null;
+    let sleepTimer = null;
+    let sleepEndTime = 0;
+    let sleepOnEnd = false;
+    let lastSavedMs = 0;
+    let localSubBlobUrl = null;
+    let subtitleOffset = 0;
+    let progressMap = {};
+    let autoSkippedIntro = false;
+    let activeSeason = video.season || "";
 
-    function formatBytes(bytes) {
-        const n = Number(bytes || 0);
-        if (!n || n <= 0) return "";
-        const units = ["B", "KB", "MB", "GB", "TB"];
-        let idx = 0;
-        let val = n;
-        while (val >= 1024 && idx < units.length - 1) {
-            val /= 1024;
-            idx += 1;
-        }
-        const digits = val >= 100 || idx <= 1 ? 0 : val >= 10 ? 1 : 2;
-        return val.toFixed(digits) + " " + units[idx];
-    }
-
-    function formatTime(seconds) {
-        const total = Math.max(0, Math.floor(Number(seconds || 0)));
-        const h = Math.floor(total / 3600);
-        const m = Math.floor((total % 3600) / 60);
-        const s = total % 60;
-        return (h > 0 ? h + ":" : "") + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+    function flashHud(msg) {
+        stageHud.textContent = msg;
+        stageHud.classList.add("is-visible");
+        if (hudTimer) clearTimeout(hudTimer);
+        hudTimer = setTimeout(function () {
+            stageHud.classList.remove("is-visible");
+        }, 820);
     }
 
     function convertSrtToWebVtt(rawText) {
@@ -86,9 +99,7 @@
             .replace(/\r\n/g, "\n")
             .replace(/\r/g, "\n")
             .trim();
-        if (clean.startsWith("WEBVTT")) {
-            return clean + "\n";
-        }
+        if (clean.startsWith("WEBVTT")) return clean + "\n";
         const converted = clean.replace(
             /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})/g,
             function (_m, sh, sm, ss, sms, eh, em, es, ems) {
@@ -102,192 +113,133 @@
         return "WEBVTT\n\n" + converted + "\n";
     }
 
-    const ctxEl = document.getElementById("watch-context");
-    const ctx = JSON.parse(ctxEl ? ctxEl.textContent : "{}");
-    const video = ctx.video || {};
-    const series = ctx.series || null;
-    const prevEpisode = ctx.prev_episode || null;
-    const nextEpisode = ctx.next_episode || null;
-    const VIDEO_KEY = video.key;
+    /* Header & Metadata ---------------------------------------------------- */
+    watchBack.href = "/title/" + title.key;
+    watchBackLabel.textContent = title.title || "Quay lại thư viện";
 
-    const viewerId = getOrCreateViewerId();
-    const progressStorageKey = PROGRESS_V2_PREFIX + VIDEO_KEY;
-    const legacyStorageKey = LEGACY_POS_PREFIX + VIDEO_KEY;
-
-    const player = document.getElementById("player");
-    const stageHud = document.getElementById("stage-hud");
-    const autonextCard = document.getElementById("autonext-card");
-    const autonextCountdown = document.getElementById("autonext-countdown");
-    const autonextTitle = document.getElementById("autonext-title");
-    const autonextGo = document.getElementById("autonext-go");
-    const autonextCancel = document.getElementById("autonext-cancel");
-
-    const seriesCrumbSep = document.getElementById("series-crumb-sep");
-    const seriesCrumbLink = document.getElementById("series-crumb-link");
-    const currentCrumb = document.getElementById("current-crumb");
-    const theaterBtn = document.getElementById("theater-btn");
-    const shortcutsBtn = document.getElementById("shortcuts-btn");
-    const shortcutsModal = document.getElementById("shortcuts-modal");
-    const closeShortcutsBtn = document.getElementById("close-shortcuts");
-
-    const videoHeading = document.getElementById("video-heading");
-    const videoFormat = document.getElementById("video-format");
-    const videoSize = document.getElementById("video-size");
-    const progressStatus = document.getElementById("progress-status");
-    const bookmarkBtn = document.getElementById("bookmark-btn");
-    const bookmarkLabel = document.getElementById("bookmark-label");
-    const restartBtn = document.getElementById("restart-btn");
-
-    const prevEpBtn = document.getElementById("prev-ep-btn");
-    const nextEpBtn = document.getElementById("next-ep-btn");
-    const autonextToggle = document.getElementById("autonext-toggle");
-    const speedSelect = document.getElementById("speed-select");
-    const localSubInput = document.getElementById("local-sub-input");
-    const localSubBtn = document.getElementById("local-sub-btn");
-    const pipBtn = document.getElementById("pip-btn");
-    const externalBtn = document.getElementById("external-btn");
-    const externalPanel = document.getElementById("external-panel");
-    const externalNote = document.getElementById("external-note");
-    const streamUrlInput = document.getElementById("stream-url-input");
-    const copyStreamBtn = document.getElementById("copy-stream-btn");
-    const openVlcBtn = document.getElementById("open-vlc-btn");
-    const downloadFileBtn = document.getElementById("download-file-btn");
-
-    const episodesPanel = document.getElementById("episodes-panel");
-    const seriesHeading = document.getElementById("series-heading");
-    const seriesEpSummary = document.getElementById("series-ep-summary");
-    const epFilterInput = document.getElementById("ep-filter-input");
-    const episodeGrid = document.getElementById("episode-grid");
-    const toastEl = document.getElementById("toast");
-
-    let hudTimer = null;
-    let toastTimer = null;
-    let autonextTimer = null;
-    let lastSavedMs = 0;
-    let localSubBlobUrl = null;
-    let seriesProgressMap = {};
-    let autoNextEnabled = safeGetStorage(AUTONEXT_KEY, "1") !== "0";
-
-    function showToast(msg) {
-        toastEl.textContent = msg;
-        toastEl.hidden = false;
-        if (toastTimer) clearTimeout(toastTimer);
-        toastTimer = setTimeout(function () {
-            toastEl.hidden = true;
-        }, 2600);
-    }
-
-    function flashHud(msg) {
-        stageHud.textContent = msg;
-        stageHud.classList.add("is-visible");
-        if (hudTimer) clearTimeout(hudTimer);
-        hudTimer = setTimeout(function () {
-            stageHud.classList.remove("is-visible");
-        }, 780);
-    }
-
-    // Header & Breadcrumbs
-    currentCrumb.textContent = video.title || video.name || "";
-    if (series) {
-        seriesCrumbSep.hidden = false;
-        seriesCrumbLink.hidden = false;
-        seriesCrumbLink.textContent = series.name;
-        seriesCrumbLink.href = "/?series=" + encodeURIComponent(series.key);
-        videoHeading.textContent =
-            series.name + " — " + (video.season ? video.season + ": " : "") + (video.title || video.name);
+    if (isSeries) {
+        const curIdx = episodes.findIndex(function (e) { return e.key === VIDEO_KEY; });
+        const epTag = RN.episodeLabel(video, curIdx >= 0 ? curIdx : 0);
+        const epSub = RN.episodeName(video);
+        deckSeries.hidden = false;
+        deckSeries.textContent = title.title;
+        deckSeries.href = "/title/" + title.key;
+        deckTitle.textContent = epTag + (epSub ? ": " + epSub : "");
     } else {
-        videoHeading.textContent = video.title || video.name || "";
+        deckTitle.textContent = title.title || video.title || video.name;
     }
 
-    videoFormat.textContent = video.ext || "VIDEO";
-    videoSize.textContent = formatBytes(video.size);
+    clear(deckMeta);
+    if (video.season) deckMeta.appendChild(el("span", { text: video.season }));
+    if (title.year) deckMeta.appendChild(el("span", { text: String(title.year) }));
+    if (video.resolution) deckMeta.appendChild(el("span", { class: "res-tag", text: video.resolution }));
+    if (video.ext) deckMeta.appendChild(el("span", { text: video.ext }));
+    if (video.size) deckMeta.appendChild(el("span", { text: RN.formatBytes(video.size) }));
 
-    // Theater Mode
-    function applyTheaterMode(enabled) {
-        document.body.classList.toggle("theater-mode", enabled);
-        theaterBtn.classList.toggle("btn-active", enabled);
-        safeSetStorage(THEATER_KEY, enabled ? "1" : "0");
+    /* Theater Mode --------------------------------------------------------- */
+    function applyTheater(on) {
+        document.body.classList.toggle("theater-mode", on);
+        theaterBtn.classList.toggle("is-on", on);
+        RN.store.set(RN.KEYS.theater, on ? "1" : "0");
     }
-    applyTheaterMode(safeGetStorage(THEATER_KEY, "0") === "1");
+    applyTheater(RN.store.get(RN.KEYS.theater, "0") === "1");
     theaterBtn.addEventListener("click", function () {
         const next = !document.body.classList.contains("theater-mode");
-        applyTheaterMode(next);
+        applyTheater(next);
         flashHud(next ? "Chế độ rạp: Bật" : "Chế độ rạp: Tắt");
     });
 
-    // Watchlist Bookmark (saves series if episode, otherwise movie)
-    const bookmarkTargetKey = series ? series.key : VIDEO_KEY;
-    const bookmarkTargetTitle = series ? series.name : (video.title || video.name);
-    function syncBookmarkUi() {
-        const map = loadJsonMap(WATCHLIST_KEY);
-        const saved = Boolean(map[bookmarkTargetKey]);
-        bookmarkBtn.classList.toggle("btn-active", saved);
-        bookmarkLabel.textContent = saved ? "Đã lưu" : (series ? "Lưu phim bộ" : "Lưu phim");
+    /* Watchlist Save ------------------------------------------------------- */
+    function syncSaveUi() {
+        const saved = RN.isSaved(title.key);
+        saveBtn.classList.toggle("is-on", saved);
+        RN.setIcon(saveIcon, saved ? "check" : "bookmark");
+        saveLabel.textContent = saved ? "Đã lưu" : "Lưu";
     }
-    syncBookmarkUi();
-    bookmarkBtn.addEventListener("click", function () {
-        const map = loadJsonMap(WATCHLIST_KEY);
-        if (map[bookmarkTargetKey]) {
-            delete map[bookmarkTargetKey];
-            showToast("Đã bỏ lưu: " + bookmarkTargetTitle);
-        } else {
-            map[bookmarkTargetKey] = Date.now();
-            showToast("Đã lưu: " + bookmarkTargetTitle);
-        }
-        safeSetStorage(WATCHLIST_KEY, JSON.stringify(map));
-        syncBookmarkUi();
+    syncSaveUi();
+    saveBtn.addEventListener("click", function () {
+        const nowSaved = RN.toggleSaved(title.key);
+        syncSaveUi();
+        RN.toast(nowSaved ? "Đã lưu: " + title.title : "Đã bỏ lưu: " + title.title);
     });
 
-    // Video Source & Automatic Google Drive Subtitles
+    /* Video Source & Subtitles --------------------------------------------- */
     player.src = "/video/" + VIDEO_KEY;
+    if (title.backdrop || video.thumb_large) {
+        player.poster = video.thumb_large || title.backdrop;
+    }
+
     if (Array.isArray(video.subtitles) && video.subtitles.length > 0) {
         video.subtitles.forEach(function (sub, idx) {
-            const track = document.createElement("track");
-            track.kind = "subtitles";
-            track.label = sub.label || ("Phụ đề " + (idx + 1));
-            track.srclang = sub.lang || "vi";
-            track.src = "/api/subtitle/" + encodeURIComponent(sub.key) + ".vtt";
-            if (idx === 0) {
-                track.default = true;
-            }
+            const track = el("track", {
+                kind: "subtitles",
+                label: sub.label || ("Phụ đề " + (idx + 1)),
+                srclang: sub.lang || "vi",
+                src: "/api/subtitle/" + encodeURIComponent(sub.key) + ".vtt",
+                default: idx === 0,
+            });
             player.appendChild(track);
         });
     }
 
-    // Playback Speed Persistence
-    const savedSpeed = parseFloat(safeGetStorage(SPEED_KEY, "1"));
-    if (Number.isFinite(savedSpeed) && savedSpeed >= 0.5 && savedSpeed <= 3) {
-        speedSelect.value = String(savedSpeed);
-        player.playbackRate = savedSpeed;
+    /* Subtitle Size & Sync Offset ------------------------------------------ */
+    const subStyleEl = document.createElement("style");
+    document.head.appendChild(subStyleEl);
+
+    function applySubSize(sizeName) {
+        const sizes = { small: "16px", medium: "21px", large: "27px" };
+        const px = sizes[sizeName] || "21px";
+        subStyleEl.textContent =
+            "video::cue { font-size: " + px + "; background: rgba(7, 11, 17, 0.72); color: #eef2f7; }";
+        RN.store.set(SUB_SIZE_KEY, sizeName);
+        document.querySelectorAll(".sub-size-btn").forEach(function (btn) {
+            btn.classList.toggle("is-on", btn.dataset.subSize === sizeName);
+        });
     }
-    player.addEventListener("loadedmetadata", function () {
-        const spd = parseFloat(speedSelect.value || "1");
-        if (Number.isFinite(spd)) player.playbackRate = spd;
-    });
-    speedSelect.addEventListener("change", function () {
-        const spd = parseFloat(speedSelect.value || "1");
-        if (Number.isFinite(spd)) {
-            player.playbackRate = spd;
-            safeSetStorage(SPEED_KEY, String(spd));
-            flashHud("Tốc độ " + spd + "x");
-        }
+    applySubSize(RN.store.get(SUB_SIZE_KEY, "medium"));
+    document.querySelectorAll(".sub-size-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            applySubSize(btn.dataset.subSize);
+        });
     });
 
-    // Local Subtitle Loader (.srt / .vtt -> WebVTT Blob)
+    function shiftSubtitles(deltaSec) {
+        const nextOffset = Math.round((subtitleOffset + deltaSec) * 10) / 10;
+        const appliedDelta = nextOffset - subtitleOffset;
+        subtitleOffset = nextOffset;
+        subOffsetLabel.textContent = (subtitleOffset > 0 ? "+" : "") + subtitleOffset.toFixed(1) + "s";
+
+        Array.from(player.textTracks).forEach(function (track) {
+            if (!track.cues) return;
+            Array.from(track.cues).forEach(function (cue) {
+                cue.startTime = Math.max(0, cue.startTime + appliedDelta);
+                cue.endTime = Math.max(cue.startTime + 0.2, cue.endTime + appliedDelta);
+            });
+        });
+    }
+
+    subTuneBtn.addEventListener("click", function () {
+        subPanel.hidden = !subPanel.hidden;
+        subTuneBtn.classList.toggle("is-on", !subPanel.hidden);
+    });
+    subEarlierBtn.addEventListener("click", function () { shiftSubtitles(-0.5); });
+    subLaterBtn.addEventListener("click", function () { shiftSubtitles(0.5); });
+    subOffsetReset.addEventListener("click", function () {
+        if (subtitleOffset !== 0) shiftSubtitles(-subtitleOffset);
+    });
+
     localSubBtn.addEventListener("click", function () {
         localSubInput.click();
     });
-
     localSubInput.addEventListener("change", async function () {
         const file = localSubInput.files && localSubInput.files[0];
         if (!file) return;
         try {
             const buffer = await file.arrayBuffer();
-            let text = "";
             const bytes = new Uint8Array(buffer);
+            let text;
             if (bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))) {
-                const enc = bytes[0] === 0xff ? "utf-16le" : "utf-16be";
-                text = new TextDecoder(enc).decode(buffer);
+                text = new TextDecoder(bytes[0] === 0xff ? "utf-16le" : "utf-16be").decode(buffer);
             } else {
                 text = new TextDecoder("utf-8").decode(buffer);
             }
@@ -295,202 +247,309 @@
             if (localSubBlobUrl) URL.revokeObjectURL(localSubBlobUrl);
             localSubBlobUrl = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
 
-            // Disable existing text tracks and attach the newly selected track
-            Array.from(player.textTracks).forEach(function (t) {
-                t.mode = "disabled";
+            Array.from(player.textTracks).forEach(function (t) { t.mode = "disabled"; });
+            const old = document.getElementById("local-user-track");
+            if (old) old.remove();
+
+            const track = el("track", {
+                id: "local-user-track",
+                kind: "subtitles",
+                label: "Phụ đề rời: " + file.name,
+                srclang: "vi",
+                src: localSubBlobUrl,
+                default: true,
             });
-            const existingLocal = document.getElementById("local-user-track");
-            if (existingLocal) existingLocal.remove();
-
-            const track = document.createElement("track");
-            track.id = "local-user-track";
-            track.kind = "subtitles";
-            track.label = "Phụ đề rời: " + file.name;
-            track.srclang = "vi";
-            track.src = localSubBlobUrl;
-            track.default = true;
             player.appendChild(track);
-
             setTimeout(function () {
                 Array.from(player.textTracks).forEach(function (t) {
                     if (t.label === track.label) t.mode = "showing";
                 });
-            }, 60);
+                subtitleOffset = 0;
+                subOffsetLabel.textContent = "0.0s";
+            }, 80);
 
-            localSubBtn.classList.add("btn-active");
-            showToast("Đã nạp phụ đề: " + file.name);
+            localSubBtn.classList.add("is-on");
+            RN.toast("Đã nạp phụ đề: " + file.name);
         } catch (_err) {
-            showToast("Không đọc được tệp phụ đề");
+            RN.toast("Không đọc được tệp phụ đề");
         } finally {
             localSubInput.value = "";
         }
     });
 
-    // Picture-in-Picture
+    /* Playback Speed & Volume Memory --------------------------------------- */
+    const savedSpeed = parseFloat(RN.store.get(RN.KEYS.speed, "1"));
+    if (Number.isFinite(savedSpeed) && savedSpeed >= 0.5 && savedSpeed <= 3) {
+        speedSelect.value = String(savedSpeed);
+        player.playbackRate = savedSpeed;
+    }
+    const savedVol = parseFloat(RN.store.get(RN.KEYS.volume, "1"));
+    if (Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1) {
+        player.volume = savedVol;
+    }
+
+    player.addEventListener("loadedmetadata", function () {
+        const spd = parseFloat(speedSelect.value || "1");
+        if (Number.isFinite(spd)) player.playbackRate = spd;
+    });
+    player.addEventListener("volumechange", function () {
+        RN.store.set(RN.KEYS.volume, String(player.volume));
+    });
+    speedSelect.addEventListener("change", function () {
+        const spd = parseFloat(speedSelect.value || "1");
+        if (Number.isFinite(spd)) {
+            player.playbackRate = spd;
+            RN.store.set(RN.KEYS.speed, String(spd));
+            flashHud("Tốc độ " + spd + "x");
+        }
+    });
+
+    /* Sleep Timer ---------------------------------------------------------- */
+    function clearSleepTimer() {
+        if (sleepTimer) {
+            clearInterval(sleepTimer);
+            sleepTimer = null;
+        }
+        sleepEndTime = 0;
+        sleepOnEnd = false;
+        sleepPill.hidden = true;
+    }
+
+    sleepSelect.addEventListener("change", function () {
+        const val = sleepSelect.value;
+        clearSleepTimer();
+        if (val === "0") {
+            RN.toast("Đã tắt hẹn giờ");
+            return;
+        }
+        if (val === "end") {
+            sleepOnEnd = true;
+            sleepPill.hidden = false;
+            sleepPillText.textContent = "Tắt sau tập này";
+            RN.toast("Sẽ dừng phát sau khi hết tập này");
+            return;
+        }
+        const mins = parseInt(val, 10);
+        if (!Number.isFinite(mins) || mins <= 0) return;
+        sleepEndTime = Date.now() + mins * 60000;
+        sleepPill.hidden = false;
+        const tick = function () {
+            const left = Math.max(0, Math.round((sleepEndTime - Date.now()) / 1000));
+            if (left <= 0) {
+                player.pause();
+                clearSleepTimer();
+                sleepSelect.value = "0";
+                RN.toast("Đã tạm dừng theo hẹn giờ ngủ");
+                return;
+            }
+            sleepPillText.textContent = "Ngủ sau " + RN.formatClock(left);
+        };
+        tick();
+        sleepTimer = setInterval(tick, 1000);
+        RN.toast("Hẹn giờ dừng phát sau " + mins + " phút");
+    });
+
+    /* Skip Intro (Metadata or Custom Local Mark) --------------------------- */
+    function getIntroWindow() {
+        const local = RN.store.json(RN.KEYS.introPrefix + title.key, null);
+        if (local && Number.isFinite(local.start) && Number.isFinite(local.end) && local.end > local.start) {
+            return local;
+        }
+        if (Number.isFinite(title.intro_start) && Number.isFinite(title.intro_end) && title.intro_end > title.intro_start) {
+            return { start: title.intro_start, end: title.intro_end };
+        }
+        return null;
+    }
+
+    let pendingIntroStart = null;
+    function syncIntroBtnLabel() {
+        const win = getIntroWindow();
+        if (pendingIntroStart !== null) {
+            markIntroBtn.classList.add("is-on");
+            markIntroLabel.textContent = "Kết thúc Intro (" + RN.formatClock(pendingIntroStart) + ")";
+        } else if (win) {
+            markIntroBtn.classList.add("is-on");
+            markIntroLabel.textContent = "Intro " + RN.formatClock(win.start) + "–" + RN.formatClock(win.end);
+        } else {
+            markIntroBtn.classList.remove("is-on");
+            markIntroLabel.textContent = "Đặt mốc Intro";
+        }
+    }
+    syncIntroBtnLabel();
+
+    markIntroBtn.addEventListener("click", function () {
+        const cur = Math.floor(player.currentTime || 0);
+        if (pendingIntroStart === null) {
+            pendingIntroStart = cur;
+            syncIntroBtnLabel();
+            RN.toast("Đã chọn đầu Intro tại " + RN.formatClock(cur) + ". Tua tới cuối Intro và bấm lại để lưu.");
+            return;
+        }
+        if (cur <= pendingIntroStart + 2) {
+            RN.store.remove(RN.KEYS.introPrefix + title.key);
+            pendingIntroStart = null;
+            syncIntroBtnLabel();
+            RN.toast("Đã xóa mốc Intro tùy chỉnh");
+            return;
+        }
+        RN.store.setJson(RN.KEYS.introPrefix + title.key, { start: pendingIntroStart, end: cur });
+        RN.toast("Đã lưu mốc Intro: " + RN.formatClock(pendingIntroStart) + " – " + RN.formatClock(cur));
+        pendingIntroStart = null;
+        syncIntroBtnLabel();
+    });
+
+    function checkSkipIntro() {
+        const win = getIntroWindow();
+        if (!win) {
+            skipIntroBtn.hidden = true;
+            return;
+        }
+        const cur = player.currentTime || 0;
+        const inWindow = cur >= win.start && cur < win.end - 1;
+        skipIntroBtn.hidden = !inWindow;
+
+        const autoSkip = RN.store.get(RN.KEYS.autoskip, "0") === "1";
+        if (inWindow && autoSkip && !autoSkippedIntro) {
+            autoSkippedIntro = true;
+            player.currentTime = win.end;
+            skipIntroBtn.hidden = true;
+            flashHud("Đã bỏ qua phần giới thiệu");
+        }
+    }
+
+    skipIntroBtn.addEventListener("click", function () {
+        const win = getIntroWindow();
+        if (!win) return;
+        player.currentTime = win.end;
+        skipIntroBtn.hidden = true;
+        flashHud("Đã bỏ qua giới thiệu");
+    });
+
+    /* PiP, Share Timestamp & External Stream / VLC ------------------------- */
     if (document.pictureInPictureEnabled) {
         pipBtn.hidden = false;
         pipBtn.addEventListener("click", async function () {
             try {
-                if (document.pictureInPictureElement) {
-                    await document.exitPictureInPicture();
-                } else {
-                    await player.requestPictureInPicture();
-                }
+                if (document.pictureInPictureElement) await document.exitPictureInPicture();
+                else await player.requestPictureInPicture();
             } catch (_err) {
-                showToast("Không thể bật Hình trong hình lúc này");
+                RN.toast("Không thể bật Hình trong hình lúc này");
             }
         });
     }
 
-    // External Stream / VLC / Codec Error Handling
-    const streamUrl = window.location.origin + "/video/" + VIDEO_KEY;
-    streamUrlInput.value = streamUrl;
-    openVlcBtn.href = "vlc://" + streamUrl;
-    downloadFileBtn.href = "/video/" + VIDEO_KEY + "?download=1";
-
-    externalBtn.addEventListener("click", function () {
-        externalPanel.hidden = !externalPanel.hidden;
-        externalBtn.classList.toggle("btn-active", !externalPanel.hidden);
-    });
-
-    copyStreamBtn.addEventListener("click", async function () {
-        try {
-            await navigator.clipboard.writeText(streamUrl);
-            showToast("Đã sao chép liên kết stream");
-        } catch (_err) {
-            streamUrlInput.select();
-            document.execCommand("copy");
-            showToast("Đã sao chép liên kết stream");
+    shareTimeBtn.addEventListener("click", async function () {
+        const sec = Math.max(0, Math.floor(player.currentTime || 0));
+        const link = window.location.origin + "/watch/" + VIDEO_KEY + (sec > 0 ? "?t=" + sec : "");
+        if (await RN.copyText(link)) {
+            RN.toast("Đã sao chép link tại " + RN.formatClock(sec));
         }
     });
 
+    const streamUrl = window.location.origin + "/video/" + VIDEO_KEY;
+    streamUrlInput.value = streamUrl;
+    openVlcBtn.href = "vlc://" + streamUrl;
+    downloadBtn.href = "/video/" + VIDEO_KEY + "?download=1";
+
+    externalBtn.addEventListener("click", function () {
+        externalPanel.hidden = !externalPanel.hidden;
+        externalBtn.classList.toggle("is-on", !externalPanel.hidden);
+    });
+    copyStreamBtn.addEventListener("click", async function () {
+        if (await RN.copyText(streamUrl)) RN.toast("Đã sao chép liên kết stream");
+    });
     player.addEventListener("error", function () {
         externalPanel.hidden = false;
         externalPanel.classList.add("is-warning");
         externalNote.textContent =
-            "Trình duyệt không giải mã được codec của tệp này (thường gặp với MKV/HEVC hoặc âm thanh AC3/DTS). Bạn có thể mở trực tiếp bằng VLC hoặc tải tệp gốc bên dưới.";
+            "Trình duyệt không giải mã được định dạng/âm thanh của tệp này (thường gặp ở MKV, HEVC, AC3 hoặc DTS). Hãy mở bằng VLC hoặc tải tệp gốc bên dưới.";
     });
 
-    // Episode Navigation & Auto-Next
+    /* Episode Nav & Auto-Next ---------------------------------------------- */
     if (prevEpisode) {
         prevEpBtn.hidden = false;
         prevEpBtn.href = "/watch/" + prevEpisode.key;
-        prevEpBtn.title = prevEpisode.title || prevEpisode.name;
     }
     if (nextEpisode) {
         nextEpBtn.hidden = false;
         nextEpBtn.href = "/watch/" + nextEpisode.key;
-        nextEpBtn.title = nextEpisode.title || nextEpisode.name;
     }
-    if (series && series.episodes && series.episodes.length > 1) {
-        autonextToggle.hidden = false;
-        function syncAutoNextUi() {
-            autonextToggle.textContent = "Tự chuyển tập: " + (autoNextEnabled ? "Bật" : "Tắt");
-            autonextToggle.classList.toggle("btn-active", autoNextEnabled);
+
+    function cancelUpNext() {
+        if (upnextTimer) {
+            clearInterval(upnextTimer);
+            upnextTimer = null;
         }
-        syncAutoNextUi();
-        autonextToggle.addEventListener("click", function () {
-            autoNextEnabled = !autoNextEnabled;
-            safeSetStorage(AUTONEXT_KEY, autoNextEnabled ? "1" : "0");
-            cancelAutoNext();
-            syncAutoNextUi();
+        upnextCard.hidden = true;
+        upnextBarFill.style.width = "0%";
+    }
+    upnextStay.addEventListener("click", cancelUpNext);
+
+    function startUpNext() {
+        const autoNext = RN.store.get(RN.KEYS.autonext, "1") !== "0";
+        if (!nextEpisode || !autoNext || sleepOnEnd) return;
+        cancelUpNext();
+        const nextIdx = episodes.findIndex(function (e) { return e.key === nextEpisode.key; });
+        const label = RN.episodeLabel(nextEpisode, nextIdx >= 0 ? nextIdx : 0);
+        const sub = RN.episodeName(nextEpisode);
+
+        clear(upnextThumb);
+        upnextThumb.appendChild(RN.art(nextEpisode.thumb || title.backdrop || title.poster, label, { landscape: true }));
+        upnextTitle.textContent = label + (sub ? ": " + sub : "");
+        upnextTitle.href = "/watch/" + nextEpisode.key;
+        upnextGo.href = "/watch/" + nextEpisode.key;
+
+        let remaining = 8;
+        upnextCount.textContent = "Tập tiếp theo sau " + remaining + "s";
+        upnextCard.hidden = false;
+        requestAnimationFrame(function () {
+            upnextBarFill.style.width = "100%";
         });
-    }
 
-    function cancelAutoNext() {
-        if (autonextTimer) {
-            clearInterval(autonextTimer);
-            autonextTimer = null;
-        }
-        autonextCard.hidden = true;
-    }
-
-    autonextCancel.addEventListener("click", cancelAutoNext);
-
-    function startAutoNextCountdown() {
-        if (!nextEpisode || !autoNextEnabled) return;
-        cancelAutoNext();
-        let remaining = 5;
-        autonextTitle.textContent = nextEpisode.title || nextEpisode.name;
-        autonextGo.href = "/watch/" + nextEpisode.key;
-        autonextCountdown.textContent = "Tập tiếp theo sau " + remaining + "s";
-        autonextCard.hidden = false;
-
-        autonextTimer = setInterval(function () {
+        upnextTimer = setInterval(function () {
             remaining -= 1;
             if (remaining <= 0) {
-                cancelAutoNext();
+                cancelUpNext();
                 window.location.href = "/watch/" + nextEpisode.key;
             } else {
-                autonextCountdown.textContent = "Tập tiếp theo sau " + remaining + "s";
+                upnextCount.textContent = "Tập tiếp theo sau " + remaining + "s";
             }
         }, 1000);
     }
 
-    // Accurate Timestamp-Based Resume & Progress Sync (fixes Math.max rewind bug!)
-    function readLocalProgress() {
-        try {
-            const raw = safeGetStorage(progressStorageKey, "");
-            if (raw) {
-                const parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === "object") {
-                    return {
-                        position: Number(parsed.position || 0),
-                        duration: Number(parsed.duration || 0),
-                        updated_at: Number(parsed.updated_at || 0),
-                        completed: Boolean(parsed.completed),
-                    };
-                }
-            }
-            const legacy = parseFloat(safeGetStorage(legacyStorageKey, "0"));
-            if (Number.isFinite(legacy) && legacy > 0) {
-                return { position: legacy, duration: 0, updated_at: 1, completed: false };
-            }
-        } catch (_err) {}
-        return { position: 0, duration: 0, updated_at: 0, completed: false };
-    }
-
-    function writeLocalProgress(position, duration, completed, updatedAtSec) {
-        const record = {
-            position: position,
-            duration: duration,
-            completed: Boolean(completed),
-            updated_at: updatedAtSec || Math.floor(Date.now() / 1000),
-        };
-        safeSetStorage(progressStorageKey, JSON.stringify(record));
-        safeRemoveStorage(legacyStorageKey);
-        seriesProgressMap[VIDEO_KEY] = record;
-    }
-
+    /* Progress Resume & Sync ----------------------------------------------- */
     async function loadProgress() {
-        const local = readLocalProgress();
+        const urlT = parseFloat(new URLSearchParams(window.location.search).get("t") || "");
+        const local = RN.readLocalProgress(VIDEO_KEY) || { position: 0, duration: 0, updated_at: 0, completed: false };
         let chosen = local;
 
         try {
-            const response = await fetch(
-                "/api/progress/" + encodeURIComponent(VIDEO_KEY) + "?viewer_id=" + encodeURIComponent(viewerId)
-            );
-            if (response.ok) {
-                const srv = await response.json();
-                const srvTime = Number(srv.updated_at || 0);
-                const locTime = Number(local.updated_at || 0);
-                if (srvTime >= locTime && srvTime > 0) {
+            const res = await fetch("/api/progress/" + encodeURIComponent(VIDEO_KEY) + "?viewer_id=" + encodeURIComponent(RN.viewerId()));
+            if (res.ok) {
+                const srv = await res.json();
+                if (Number(srv.updated_at || 0) >= Number(local.updated_at || 0) && Number(srv.updated_at || 0) > 0) {
                     chosen = {
                         position: Number(srv.position || 0),
                         duration: Number(srv.duration || 0),
-                        updated_at: srvTime,
+                        updated_at: Number(srv.updated_at || 0),
                         completed: Boolean(srv.completed),
                     };
-                    writeLocalProgress(chosen.position, chosen.duration, chosen.completed, srvTime);
+                    RN.writeLocalProgress(VIDEO_KEY, chosen);
                 }
             }
         } catch (_err) {}
 
-        function applyResumePosition() {
+        function applyStart() {
+            if (Number.isFinite(urlT) && urlT > 0) {
+                const target = Number.isFinite(player.duration) ? Math.min(urlT, Math.max(0, player.duration - 2)) : urlT;
+                player.currentTime = target;
+                progressStatus.textContent = "Mở tại mốc " + RN.formatClock(target);
+                return;
+            }
             const pos = Number(chosen.position || 0);
             if (!chosen.completed && pos > 5 && (!Number.isFinite(player.duration) || pos < player.duration - 5)) {
                 player.currentTime = pos;
-                progressStatus.textContent = "Tiếp tục từ " + formatTime(pos);
+                progressStatus.textContent = "Tiếp tục từ " + RN.formatClock(pos);
             } else if (chosen.completed) {
                 progressStatus.textContent = "Đã xem trước đó — phát từ đầu";
             } else {
@@ -498,221 +557,182 @@
             }
         }
 
-        if (player.readyState >= 1) {
-            applyResumePosition();
-        } else {
-            player.addEventListener("loadedmetadata", applyResumePosition, { once: true });
-        }
+        if (player.readyState >= 1) applyStart();
+        else player.addEventListener("loadedmetadata", applyStart, { once: true });
     }
 
-    async function saveProgress(force, explicitPosition, markCompleted) {
-        if (!Number.isFinite(player.currentTime) && explicitPosition === undefined) return;
-        const position = explicitPosition !== undefined ? explicitPosition : player.currentTime;
-        const duration = Number.isFinite(player.duration) ? player.duration : 0;
-        const nowSec = Math.floor(Date.now() / 1000);
-        const isCompleted = Boolean(markCompleted || (duration > 0 && position >= Math.max(duration - 2, 0)));
-        const effectivePos = isCompleted ? 0 : position;
+    async function saveProgress(force, explicitPos, markCompleted) {
+        if (!Number.isFinite(player.currentTime) && explicitPos === undefined) return;
+        const pos = explicitPos !== undefined ? explicitPos : player.currentTime;
+        const dur = Number.isFinite(player.duration) ? player.duration : 0;
+        const isDone = Boolean(markCompleted || (dur > 0 && pos >= Math.max(dur - 2, 0)));
+        const effectivePos = isDone ? 0 : pos;
 
-        writeLocalProgress(effectivePos, duration, isCompleted, nowSec);
+        const saved = RN.writeLocalProgress(VIDEO_KEY, {
+            position: effectivePos,
+            duration: dur,
+            completed: isDone,
+            updated_at: Math.floor(Date.now() / 1000),
+        });
+        progressMap[VIDEO_KEY] = saved;
 
         const nowMs = Date.now();
         if (!force && nowMs - lastSavedMs < 2000) return;
         lastSavedMs = nowMs;
 
-        const payload = JSON.stringify({
-            viewer_id: viewerId,
-            position: effectivePos,
-            duration: duration,
-            completed: isCompleted,
-        });
-
         try {
             const res = await fetch("/api/progress/" + encodeURIComponent(VIDEO_KEY), {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: payload,
+                body: JSON.stringify({
+                    viewer_id: RN.viewerId(),
+                    position: effectivePos,
+                    duration: dur,
+                    completed: isDone,
+                }),
                 keepalive: true,
             });
             if (res.ok) {
-                progressStatus.textContent = isCompleted
-                    ? "Đã hoàn thành"
-                    : "Đã lưu tại " + formatTime(effectivePos);
+                progressStatus.textContent = isDone
+                    ? "Đã đánh dấu hoàn thành"
+                    : "Đã lưu tại " + RN.formatClock(effectivePos);
             }
         } catch (_err) {}
     }
 
     restartBtn.addEventListener("click", function () {
-        cancelAutoNext();
+        cancelUpNext();
         player.currentTime = 0;
         saveProgress(true, 0, false);
-        progressStatus.textContent = "Đặt lại về 00:00";
+        progressStatus.textContent = "Phát lại từ 00:00";
         player.play().catch(function () {});
         flashHud("Phát lại từ đầu");
     });
 
     player.addEventListener("timeupdate", function () {
+        checkSkipIntro();
         saveProgress(false);
     });
-
     player.addEventListener("seeked", function () {
-        cancelAutoNext();
+        cancelUpNext();
+        checkSkipIntro();
         saveProgress(true);
     });
-
     player.addEventListener("pause", function () {
         if (!player.ended) saveProgress(true);
     });
-
     player.addEventListener("ended", function () {
         saveProgress(true, 0, true);
-        renderEpisodesGrid();
-        startAutoNextCountdown();
+        renderSidebar();
+        if (sleepOnEnd) {
+            clearSleepTimer();
+            sleepSelect.value = "0";
+            RN.toast("Đã hết tập — dừng phát theo hẹn giờ ngủ");
+            return;
+        }
+        startUpNext();
     });
 
     window.addEventListener("beforeunload", function () {
         if (!Number.isFinite(player.currentTime)) return;
         const pos = player.ended ? 0 : (player.currentTime || 0);
         const dur = Number.isFinite(player.duration) ? player.duration : 0;
-        writeLocalProgress(pos, dur, player.ended, Math.floor(Date.now() / 1000));
-        const payload = JSON.stringify({
-            viewer_id: viewerId,
-            position: pos,
-            duration: dur,
-            completed: Boolean(player.ended),
-        });
+        const done = Boolean(player.ended || (dur > 0 && pos >= Math.max(dur - 2, 0)));
+        const effectivePos = done ? 0 : pos;
+        RN.writeLocalProgress(VIDEO_KEY, { position: effectivePos, duration: dur, completed: done });
         if (navigator.sendBeacon) {
             navigator.sendBeacon(
                 "/api/progress/" + encodeURIComponent(VIDEO_KEY),
-                new Blob([payload], { type: "application/json" })
+                new Blob([JSON.stringify({
+                    viewer_id: RN.viewerId(),
+                    position: effectivePos,
+                    duration: dur,
+                    completed: done,
+                })], { type: "application/json" })
             );
         }
     });
 
-    // Series Episode Panel on Watch Page
-    function renderEpisodesGrid() {
-        if (!series || !Array.isArray(series.episodes)) {
-            episodesPanel.hidden = true;
+    /* Episode Sidebar ------------------------------------------------------ */
+    function renderSidebar() {
+        if (!isSeries || !episodes.length) {
+            watchSide.hidden = true;
+            watchLayout.classList.add("no-side");
             return;
         }
-        episodesPanel.hidden = false;
-        seriesHeading.textContent = series.name;
-        seriesEpSummary.textContent = series.episodes.length + " tập";
+        watchSide.hidden = false;
+        watchLayout.classList.remove("no-side");
+        sideSeriesTitle.textContent = title.title;
+        sideSummary.textContent = episodes.length + " tập";
 
-        const q = normalizeSearch(epFilterInput.value.trim());
-        episodeGrid.innerHTML = "";
+        const seasons = title.seasons || [];
+        clear(sideSeason);
+        if (seasons.length > 1) {
+            sideSeason.hidden = false;
+            sideSeason.appendChild(el("option", { value: "", text: "Mọi phần" }));
+            seasons.forEach(function (s) {
+                sideSeason.appendChild(el("option", { value: s, text: s, selected: activeSeason === s }));
+            });
+        } else {
+            sideSeason.hidden = true;
+        }
 
-        series.episodes.forEach(function (ep, index) {
-            if (q && !normalizeSearch(ep.name + " " + (ep.season || "")).includes(q)) {
+        const q = RN.normalize(sideFilter.value.trim());
+        clear(sideList);
+
+        episodes.forEach(function (ep, idx) {
+            if (activeSeason && ep.season !== activeSeason) return;
+            const epLabel = RN.episodeLabel(ep, idx);
+            const epSub = RN.episodeName(ep);
+            if (q && RN.normalize([epLabel, epSub, ep.name, ep.season].join(" ")).indexOf(q) === -1) {
                 return;
             }
             const isCurrent = ep.key === VIDEO_KEY;
-            const prog = seriesProgressMap[ep.key];
-            const isDone = prog && (prog.completed || (prog.duration > 0 && prog.position === 0 && prog.updated_at > 0));
-            const isWatching = prog && !isDone && prog.position > 5;
+            const st = RN.progressState(progressMap, ep.key);
+            const pct = st.status === "done" ? 100 : st.percent;
 
-            const tile = document.createElement("a");
-            tile.className = "ep-tile" + (isCurrent ? " is-current" : "");
-            tile.href = "/watch/" + ep.key;
+            const thumb = el("div", { class: "side-thumb" }, [
+                RN.art(ep.thumb || title.backdrop || title.poster, epLabel, { landscape: true }),
+                isCurrent ? el("div", { class: "side-now" }, RN.icon("play")) : null,
+                pct > 0 ? el("div", { class: "bar" + (st.status === "done" ? " is-done" : "") }, el("i", { style: "width:" + pct + "%" })) : null,
+            ]);
 
-            const top = document.createElement("div");
-            top.className = "ep-tile-top";
+            const metaItems = [];
+            if (isCurrent) metaItems.push(el("span", { style: "color:var(--accent-2)", text: "Đang phát" }));
+            else if (st.status === "done") metaItems.push(el("span", { class: "is-done", text: "Đã xem" }));
+            else if (st.status === "watching") metaItems.push(el("span", { text: RN.formatClock(st.position) }));
+            else if (ep.duration) metaItems.push(el("span", { text: RN.formatDuration(ep.duration) }));
 
-            const num = document.createElement("span");
-            num.className = "ep-tile-num";
-            num.textContent =
-                "Tập " + String(index + 1).padStart(2, "0") + (ep.season ? " (" + ep.season + ")" : "");
-            top.appendChild(num);
-
-            if (isCurrent) {
-                const badge = document.createElement("span");
-                badge.className = "tag";
-                badge.style.color = "var(--accent)";
-                badge.style.borderColor = "var(--accent-border)";
-                badge.textContent = "Đang phát";
-                top.appendChild(badge);
-            } else if (isDone) {
-                const done = document.createElement("span");
-                done.className = "meta-done-label";
-                done.textContent = "Đã xem";
-                top.appendChild(done);
-            }
-            tile.appendChild(top);
-
-            const title = document.createElement("div");
-            title.className = "ep-tile-title";
-            title.textContent = ep.title || ep.name;
-            tile.appendChild(title);
-
-            if (isWatching && !isCurrent) {
-                const pct = prog.duration > 0
-                    ? Math.min(98, Math.max(5, Math.round((prog.position / prog.duration) * 100)))
-                    : 25;
-                const track = document.createElement("div");
-                track.className = "progress-track";
-                const fill = document.createElement("div");
-                fill.className = "progress-fill";
-                fill.style.width = pct + "%";
-                track.appendChild(fill);
-                tile.appendChild(track);
-            }
-
-            episodeGrid.appendChild(tile);
+            sideList.appendChild(el("li", null, el("a", {
+                class: "side-item" + (isCurrent ? " is-current" : ""),
+                href: "/watch/" + ep.key,
+            }, [
+                thumb,
+                el("div", null, [
+                    el("div", { class: "side-label", text: epLabel + (ep.season ? " · " + ep.season : "") }),
+                    el("div", { class: "side-name", text: epSub || ep.title || ep.name }),
+                    metaItems.length ? el("div", { class: "side-meta" }, metaItems) : null,
+                ]),
+            ])));
         });
     }
 
-    async function loadSeriesProgress() {
-        if (!series) return;
-        try {
-            const res = await fetch("/api/progress?viewer_id=" + encodeURIComponent(viewerId));
-            if (res.ok) {
-                const data = await res.json();
-                seriesProgressMap = Object.assign({}, (data && data.items) || {}, seriesProgressMap);
-                renderEpisodesGrid();
-            }
-        } catch (_err) {}
-    }
-
-    if (epFilterInput) {
-        epFilterInput.addEventListener("input", renderEpisodesGrid);
-    }
-
-    // Modal & Keyboard Shortcuts
-    function openModal() {
-        shortcutsModal.hidden = false;
-    }
-    function closeModal() {
-        shortcutsModal.hidden = true;
-    }
-    shortcutsBtn.addEventListener("click", openModal);
-    closeShortcutsBtn.addEventListener("click", closeModal);
-    shortcutsModal.addEventListener("click", function (e) {
-        if (e.target === shortcutsModal) closeModal();
+    sideSeason.addEventListener("change", function () {
+        activeSeason = sideSeason.value;
+        renderSidebar();
     });
+    sideFilter.addEventListener("input", renderSidebar);
 
+    /* Keyboard Shortcuts --------------------------------------------------- */
     document.addEventListener("keydown", function (e) {
         const tag = (e.target && e.target.tagName) || "";
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-            if (e.key === "Escape") e.target.blur();
-            return;
-        }
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || RN.hasOpenOverlay()) return;
         if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-        // Avoid double-triggering when native <video> element itself already has keyboard focus for Space/Arrows
-        const onVideoElement = e.target === player;
-
-        if (e.key === "Escape" && !shortcutsModal.hidden) {
-            closeModal();
-            return;
-        }
-        if (e.key === "?") {
-            e.preventDefault();
-            if (shortcutsModal.hidden) openModal();
-            else closeModal();
-            return;
-        }
-
+        const onVideo = e.target === player;
         const key = e.key.toLowerCase();
-        if (key === "k" || (e.key === " " && !onVideoElement)) {
+
+        if (key === "k" || (e.key === " " && !onVideo)) {
             e.preventDefault();
             if (player.paused) {
                 player.play().catch(function () {});
@@ -721,21 +741,21 @@
                 player.pause();
                 flashHud("Tạm dừng");
             }
-        } else if (key === "j" || (e.key === "ArrowLeft" && !onVideoElement)) {
+        } else if (key === "j" || (e.key === "ArrowLeft" && !onVideo)) {
             e.preventDefault();
             player.currentTime = Math.max(0, (player.currentTime || 0) - 10);
             flashHud("-10 giây");
-        } else if (key === "l" || (e.key === "ArrowRight" && !onVideoElement)) {
+        } else if (key === "l" || (e.key === "ArrowRight" && !onVideo)) {
             e.preventDefault();
             const maxT = Number.isFinite(player.duration) ? player.duration : (player.currentTime || 0) + 10;
             player.currentTime = Math.min(maxT, (player.currentTime || 0) + 10);
             flashHud("+10 giây");
-        } else if (e.key === "ArrowUp" && !onVideoElement) {
+        } else if (e.key === "ArrowUp" && !onVideo) {
             e.preventDefault();
             player.volume = Math.min(1, Math.round((player.volume + 0.1) * 10) / 10);
             player.muted = false;
             flashHud("Âm lượng " + Math.round(player.volume * 100) + "%");
-        } else if (e.key === "ArrowDown" && !onVideoElement) {
+        } else if (e.key === "ArrowDown" && !onVideo) {
             e.preventDefault();
             player.volume = Math.max(0, Math.round((player.volume - 0.1) * 10) / 10);
             flashHud("Âm lượng " + Math.round(player.volume * 100) + "%");
@@ -745,17 +765,17 @@
             flashHud(player.muted ? "Đã tắt tiếng" : "Đã bật tiếng");
         } else if (key === "f") {
             e.preventDefault();
-            if (document.fullscreenElement) {
-                document.exitFullscreen().catch(function () {});
-            } else {
-                player.requestFullscreen().catch(function () {});
-            }
+            if (document.fullscreenElement) document.exitFullscreen().catch(function () {});
+            else player.requestFullscreen().catch(function () {});
         } else if (key === "t") {
             e.preventDefault();
             theaterBtn.click();
         } else if (key === "p" && !pipBtn.hidden) {
             e.preventDefault();
             pipBtn.click();
+        } else if (key === "i" && !skipIntroBtn.hidden) {
+            e.preventDefault();
+            skipIntroBtn.click();
         } else if (key === "n" && e.shiftKey && prevEpisode) {
             e.preventDefault();
             window.location.href = "/watch/" + prevEpisode.key;
@@ -766,14 +786,33 @@
     });
 
     // Boot
-    loadProgress();
-    renderEpisodesGrid();
-    loadSeriesProgress();
+    RN.initChrome({
+        solidNav: true,
+        shortcuts: [
+            ["Phát / Tạm dừng", ["Space", "K"]],
+            ["Tua lùi / tới 10 giây", ["J", "←", "→", "L"]],
+            ["Tăng / Giảm âm lượng", ["↑", "↓"]],
+            ["Tắt / Bật tiếng", ["M"]],
+            ["Toàn màn hình / Chế độ rạp", ["F", "T"]],
+            ["Hình trong hình (PiP)", ["P"]],
+            ["Bỏ qua giới thiệu", ["I"]],
+            ["Tập tiếp theo / Tập trước", ["N", "Shift N"]],
+        ],
+    });
 
-    setTimeout(function () {
-        const curTile = episodeGrid && episodeGrid.querySelector(".ep-tile.is-current");
-        if (curTile) {
-            curTile.scrollIntoView({ block: "nearest", behavior: "smooth" });
-        }
-    }, 100);
+    const epKeys = isSeries ? episodes.map(function (e) { return e.key; }) : [VIDEO_KEY];
+    progressMap = RN.localProgressMap(epKeys);
+    loadProgress();
+    renderSidebar();
+
+    if (isSeries) {
+        RN.syncProgress(epKeys, progressMap).then(function (synced) {
+            progressMap = synced;
+            renderSidebar();
+        });
+        setTimeout(function () {
+            const cur = sideList.querySelector(".side-item.is-current");
+            if (cur) cur.scrollIntoView({ block: "nearest" });
+        }, 120);
+    }
 })();

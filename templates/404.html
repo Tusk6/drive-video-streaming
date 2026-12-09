@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="vi">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Không tìm thấy | __SITE_NAME__</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <header id="topnav" class="topnav is-solid">
+        <div class="shell topnav-inner">
+            <a class="brand" href="/">
+                <span class="brand-mark" aria-hidden="true"></span>
+                <span>__SITE_NAME__</span>
+            </a>
+            <div class="topnav-actions">
+                <button class="search-trigger" type="button" data-action="palette" aria-label="Tìm kiếm">
+                    <span data-icon="search"></span>
+                    <span>Tìm phim, tập...</span>
+                    <kbd>/</kbd>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <main class="shell lost">
+        <div>
+            <h1>404</h1>
+            <p>__MESSAGE__</p>
+            <a class="btn btn-primary btn-lg" href="/">
+                <span data-icon="arrowLeft"></span>
+                <span>Về trang chủ</span>
+            </a>
+        </div>
+    </main>
+
+    <script src="/static/common.js"></script>
+    <script>
+        if (window.RN) window.RN.initChrome({ solidNav: true });
+    </script>
+</body>
+</html>

@@ -191,10 +191,17 @@ def init_db():
             "video_key TEXT NOT NULL, "
             "position REAL NOT NULL DEFAULT 0, "
             "duration REAL NOT NULL DEFAULT 0, "
+            "completed INTEGER NOT NULL DEFAULT 0, "
             "updated_at INTEGER NOT NULL, "
             "PRIMARY KEY (viewer_id, video_key)"
             ")"
         )
+        cols = {row[1] for row in connection.execute("PRAGMA table_info(progress)").fetchall()}
+        if "completed" not in cols:
+            connection.execute("ALTER TABLE progress ADD COLUMN completed INTEGER NOT NULL DEFAULT 0")
+            connection.execute(
+                "UPDATE progress SET completed = 1 WHERE duration > 0 AND position = 0"
+            )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_progress_viewer "
             "ON progress (viewer_id, updated_at DESC)"
@@ -1539,7 +1546,7 @@ def list_progress(viewer_id: str = ""):
     connection = db_connect()
     try:
         rows = connection.execute(
-            "SELECT video_key, position, duration, updated_at FROM progress "
+            "SELECT video_key, position, duration, completed, updated_at FROM progress "
             "WHERE viewer_id=? ORDER BY updated_at DESC LIMIT 1000",
             (viewer_id,),
         ).fetchall()
@@ -1551,9 +1558,9 @@ def list_progress(viewer_id: str = ""):
                 "position": pos,
                 "duration": dur,
                 "updated_at": updated,
-                "completed": bool(dur > 0 and pos == 0.0),
+                "completed": bool(comp),
             }
-            for key, pos, dur, updated in rows
+            for key, pos, dur, comp, updated in rows
         }
     }
 
@@ -1569,15 +1576,15 @@ def get_progress(video_key: str, viewer_id: str = ""):
     connection = db_connect()
     try:
         row = connection.execute(
-            "SELECT position, duration, updated_at FROM progress WHERE viewer_id=? AND video_key=?",
+            "SELECT position, duration, completed, updated_at FROM progress WHERE viewer_id=? AND video_key=?",
             (viewer_id, key),
         ).fetchone()
     finally:
         connection.close()
     if row is None:
         return empty
-    pos, dur, updated = row
-    return {"position": pos, "duration": dur, "updated_at": updated, "completed": bool(dur > 0 and pos == 0.0)}
+    pos, dur, comp, updated = row
+    return {"position": pos, "duration": dur, "updated_at": updated, "completed": bool(comp)}
 
 
 @app.post("/api/progress/{video_key}")
@@ -1595,16 +1602,18 @@ def save_progress(video_key: str, payload: ProgressPayload):
     completed = bool(payload.completed)
     if completed or (duration > 0 and position >= max(duration - 2.0, 0.0)):
         position = 0.0
-        completed = duration > 0
+        completed = True
 
     updated_at = int(time.time())
     connection = db_connect()
     try:
         connection.execute(
-            "INSERT INTO progress (viewer_id, video_key, position, duration, updated_at) VALUES (?, ?, ?, ?, ?) "
+            "INSERT INTO progress (viewer_id, video_key, position, duration, completed, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(viewer_id, video_key) DO UPDATE SET "
-            "position=excluded.position, duration=excluded.duration, updated_at=excluded.updated_at",
-            (viewer_id, key, position, duration, updated_at),
+            "position=excluded.position, duration=excluded.duration, "
+            "completed=excluded.completed, updated_at=excluded.updated_at",
+            (viewer_id, key, position, duration, 1 if completed else 0, updated_at),
         )
         connection.commit()
     finally:

@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="vi">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>__PAGE_TITLE__</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+    <header id="topnav" class="topnav">
+        <div class="shell topnav-inner">
+            <a class="brand" href="/">
+                <span class="brand-mark" aria-hidden="true"></span>
+                <span>__SITE_NAME__</span>
+            </a>
+
+            <nav class="topnav-links" aria-label="Điều hướng">
+                <a href="/">Trang chủ</a>
+                <a href="/?kind=movie">Phim lẻ</a>
+                <a href="/?kind=series">Phim bộ</a>
+                <a href="/?saved=1">Đã lưu</a>
+            </nav>
+
+            <div class="topnav-actions">
+                <button class="search-trigger" type="button" data-action="palette" aria-label="Tìm kiếm">
+                    <span data-icon="search"></span>
+                    <span>Tìm phim, tập...</span>
+                    <kbd>/</kbd>
+                </button>
+                <button class="icon-btn" type="button" data-action="settings" title="Cài đặt & Đồng bộ" aria-label="Cài đặt">
+                    <span data-icon="settings"></span>
+                </button>
+                <button class="icon-btn" type="button" data-action="shortcuts" title="Phím tắt (?)" aria-label="Phím tắt">
+                    <span data-icon="keyboard"></span>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <section id="title-hero" class="title-hero">
+        <div id="hero-media" class="hero-media"></div>
+        <div class="shell title-hero-inner">
+            <div id="title-poster" class="title-poster"></div>
+            <div class="title-info">
+                <nav class="crumbs" aria-label="Đường dẫn">
+                    <a href="/">Thư viện</a>
+                    <span>/</span>
+                    <a id="crumb-kind" href="/"></a>
+                    <span>/</span>
+                    <span id="crumb-title"></span>
+                </nav>
+                <h1 id="title-name" class="title-name"></h1>
+                <p id="title-alt" class="hero-alt" hidden></p>
+                <div id="title-meta" class="meta-line"></div>
+                <div id="title-genres" class="genre-list" hidden></div>
+                <p id="title-tagline" class="title-tagline" hidden></p>
+                <p id="title-overview" class="title-overview" hidden></p>
+
+                <div id="title-progress" class="title-progress" hidden>
+                    <div class="bar"><i id="title-progress-bar"></i></div>
+                    <span id="title-progress-text"></span>
+                </div>
+
+                <div class="title-actions">
+                    <a id="primary-play" class="btn btn-primary btn-lg" href="#">
+                        <span data-icon="play"></span>
+                        <span id="primary-play-label">Phát phim</span>
+                    </a>
+                    <button id="save-btn" class="btn btn-glass btn-lg" type="button">
+                        <span id="save-icon" data-icon="bookmark"></span>
+                        <span id="save-label">Lưu vào danh sách</span>
+                    </button>
+                    <button id="reset-progress-btn" class="btn btn-ghost btn-lg" type="button" hidden>
+                        <span data-icon="restart"></span>
+                        <span>Đặt lại tiến độ</span>
+                    </button>
+                    <button id="mark-watched-btn" class="btn btn-ghost btn-lg" type="button" hidden>
+                        <span data-icon="check"></span>
+                        <span>Đánh dấu đã xem</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <main class="shell title-main">
+        <section id="episodes-section" class="section" hidden>
+            <div class="section-head">
+                <div>
+                    <h2 class="section-title">Danh sách tập</h2>
+                    <p id="episodes-summary" class="section-note"></p>
+                </div>
+                <div class="catalog-tools">
+                    <div id="season-tabs" class="season-tabs" hidden></div>
+                    <input id="ep-filter" class="filter-input" type="search" placeholder="Lọc theo tên hoặc số tập..." autocomplete="off">
+                </div>
+            </div>
+            <ul id="episode-list" class="episode-list"></ul>
+        </section>
+
+        <section class="section">
+            <div class="section-head">
+                <h2 class="section-title">Thông tin tệp & Kỹ thuật</h2>
+            </div>
+            <dl id="spec-grid" class="spec-grid"></dl>
+        </section>
+
+        <section id="related-section" class="section" hidden>
+            <div class="section-head">
+                <div>
+                    <h2 class="section-title">Có thể bạn cũng thích</h2>
+                    <p class="section-note">Gợi ý theo thể loại và thư viện hiện có</p>
+                </div>
+                <div class="rail-arrows">
+                    <button class="icon-btn" type="button" data-rail-prev="related-rail" aria-label="Cuộn trái"><span data-icon="chevronLeft"></span></button>
+                    <button class="icon-btn" type="button" data-rail-next="related-rail" aria-label="Cuộn phải"><span data-icon="chevronRight"></span></button>
+                </div>
+            </div>
+            <div id="related-rail" class="rail-track is-posters"></div>
+        </section>
+    </main>
+
+    <footer class="site-footer">
+        <div class="shell">
+            <span>__SITE_NAME__ — Phát trực tiếp từ Google Drive</span>
+            <a href="/">Quay về trang chủ</a>
+        </div>
+    </footer>
+
+    <script id="title-context" type="application/json">__TITLE_CONTEXT_JSON__</script>
+    <script src="/static/common.js"></script>
+    <script src="/static/title.js"></script>
+</body>
+</html>

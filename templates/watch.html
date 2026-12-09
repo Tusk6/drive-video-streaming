@@ -6,162 +6,206 @@
     <title>__PAGE_TITLE__</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/static/styles.css">
 </head>
-<body>
-    <main class="watch-shell">
-        <div class="watch-topbar">
-            <nav class="breadcrumbs" aria-label="Điều hướng">
-                <a class="crumb-link" href="/">
-                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="m15 18-6-6 6-6"/>
-                    </svg>
-                    <span>Thư viện</span>
-                </a>
-                <span id="series-crumb-sep" class="crumb-sep" hidden>/</span>
-                <a id="series-crumb-link" class="crumb-link" href="/" hidden></a>
-                <span class="crumb-sep">/</span>
-                <span id="current-crumb" class="crumb-current"></span>
-            </nav>
+<body class="page-watch">
+    <header class="watch-bar">
+        <a id="watch-back" class="watch-back" href="/">
+            <span data-icon="arrowLeft"></span>
+            <span id="watch-back-label">Quay lại thư viện</span>
+        </a>
 
-            <div class="header-actions">
-                <button id="theater-btn" class="btn btn-sm" type="button" title="Phím tắt: T">
-                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <rect x="2" y="5" width="20" height="14" rx="2"/>
-                    </svg>
-                    <span>Chế độ rạp</span>
-                </button>
-                <button id="shortcuts-btn" class="btn btn-sm btn-ghost" type="button" title="Phím tắt: ?">
-                    <span>Phím tắt ?</span>
-                </button>
-            </div>
+        <div class="watch-bar-actions">
+            <span id="sleep-pill" class="timer-pill" hidden>
+                <span data-icon="clock"></span>
+                <span id="sleep-pill-text"></span>
+            </span>
+            <button class="icon-btn" type="button" data-action="palette" title="Tìm phim (Ctrl K)" aria-label="Tìm kiếm">
+                <span data-icon="search"></span>
+            </button>
+            <button id="theater-btn" class="icon-btn" type="button" title="Chế độ rạp (T)" aria-label="Chế độ rạp">
+                <span data-icon="theater"></span>
+            </button>
+            <button class="icon-btn" type="button" data-action="settings" title="Cài đặt & Đồng bộ" aria-label="Cài đặt">
+                <span data-icon="settings"></span>
+            </button>
+            <button class="icon-btn" type="button" data-action="shortcuts" title="Phím tắt (?)" aria-label="Phím tắt">
+                <span data-icon="keyboard"></span>
+            </button>
         </div>
+    </header>
 
-        <section class="stage-frame" aria-label="Trình phát video">
-            <video id="player" class="video-element" controls playsinline preload="metadata"></video>
-            <div id="stage-hud" class="stage-hud" aria-hidden="true"></div>
+    <div id="watch-layout" class="watch-layout">
+        <main>
+            <section class="stage" aria-label="Trình phát video">
+                <video id="player" controls playsinline preload="metadata" crossorigin="anonymous"></video>
+                <div id="stage-hud" class="stage-hud" aria-hidden="true"></div>
 
-            <div id="autonext-card" class="autonext-card" hidden>
-                <div id="autonext-countdown" class="autonext-label">Tập tiếp theo sau 5s</div>
-                <div id="autonext-title" class="autonext-title"></div>
-                <div class="autonext-actions">
-                    <a id="autonext-go" class="btn btn-sm btn-accent" href="#">Phát ngay</a>
-                    <button id="autonext-cancel" class="btn btn-sm" type="button">Ở lại</button>
+                <button id="skip-intro-btn" class="skip-intro" type="button" hidden>
+                    <span>Bỏ qua giới thiệu</span>
+                    <span data-icon="skip"></span>
+                </button>
+
+                <div id="upnext-card" class="upnext" hidden>
+                    <div id="upnext-thumb" class="upnext-thumb"></div>
+                    <div>
+                        <div id="upnext-count" class="upnext-count">Tập tiếp theo sau 8s</div>
+                        <a id="upnext-title" class="upnext-title" href="#"></a>
+                        <div class="upnext-actions">
+                            <a id="upnext-go" class="btn btn-primary btn-sm" href="#">Phát ngay</a>
+                            <button id="upnext-stay" class="btn btn-ghost btn-sm" type="button">Ở lại</button>
+                        </div>
+                    </div>
+                    <div class="upnext-bar"><i id="upnext-bar-fill"></i></div>
                 </div>
-            </div>
-        </section>
+            </section>
 
-        <section class="player-deck">
-            <div class="player-title-row">
-                <div>
-                    <h1 id="video-heading" class="watch-title"></h1>
-                    <div class="watch-subline">
-                        <span id="video-format" class="tag"></span>
-                        <span id="video-size" class="mono"></span>
-                        <span class="sync-badge">
-                            <span class="sync-dot" aria-hidden="true"></span>
+            <section class="deck">
+                <div class="deck-head">
+                    <div>
+                        <a id="deck-series" class="deck-series" href="/" hidden></a>
+                        <h1 id="deck-title" class="deck-title"></h1>
+                        <div id="deck-meta" class="meta-line"></div>
+                        <div class="deck-status">
+                            <span class="live-dot" aria-hidden="true"></span>
                             <span id="progress-status">Đang đồng bộ vị trí xem...</span>
-                        </span>
+                        </div>
+                    </div>
+
+                    <div class="deck-nav">
+                        <a id="prev-ep-btn" class="btn btn-ghost btn-sm" href="#" hidden>
+                            <span data-icon="prev"></span>
+                            <span>Tập trước</span>
+                        </a>
+                        <a id="next-ep-btn" class="btn btn-primary btn-sm" href="#" hidden>
+                            <span>Tập tiếp theo</span>
+                            <span data-icon="skip"></span>
+                        </a>
                     </div>
                 </div>
-                <div class="deck-group">
-                    <button id="bookmark-btn" class="btn btn-sm" type="button">
-                        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>
-                        </svg>
-                        <span id="bookmark-label">Lưu phim</span>
-                    </button>
-                    <button id="restart-btn" class="btn btn-sm" type="button">Xem lại từ đầu</button>
-                </div>
-            </div>
 
-            <div class="deck-toolbar">
-                <div class="deck-group">
-                    <a id="prev-ep-btn" class="btn btn-sm" href="#" hidden>
-                        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <polygon points="19 20 9 12 19 4 19 20"/>
-                            <line x1="5" y1="19" x2="5" y2="5"/>
-                        </svg>
-                        <span>Tập trước</span>
-                    </a>
-                    <a id="next-ep-btn" class="btn btn-sm btn-accent" href="#" hidden>
-                        <span>Tập tiếp theo</span>
-                        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <polygon points="5 4 15 12 5 20 5 4"/>
-                            <line x1="19" y1="5" x2="19" y2="19"/>
-                        </svg>
-                    </a>
-                    <button id="autonext-toggle" class="btn btn-sm" type="button" hidden>
-                        Tự chuyển tập: Bật
-                    </button>
+                <div class="deck-tools">
+                    <div class="tool-group">
+                        <label class="select-chip">
+                            <span>Tốc độ</span>
+                            <select id="speed-select" aria-label="Tốc độ phát">
+                                <option value="0.75">0.75x</option>
+                                <option value="1" selected>1x</option>
+                                <option value="1.25">1.25x</option>
+                                <option value="1.5">1.5x</option>
+                                <option value="1.75">1.75x</option>
+                                <option value="2">2x</option>
+                            </select>
+                        </label>
+
+                        <label class="select-chip">
+                            <span>Hẹn tắt</span>
+                            <select id="sleep-select" aria-label="Hẹn giờ tắt">
+                                <option value="0">Tắt</option>
+                                <option value="15">15 phút</option>
+                                <option value="30">30 phút</option>
+                                <option value="45">45 phút</option>
+                                <option value="60">60 phút</option>
+                                <option value="end">Hết tập này</option>
+                            </select>
+                        </label>
+
+                        <input id="local-sub-input" type="file" accept=".srt,.vtt" hidden>
+                        <button id="local-sub-btn" class="chip-btn" type="button">
+                            <span data-icon="captions"></span>
+                            <span>Phụ đề rời</span>
+                        </button>
+
+                        <button id="sub-tune-btn" class="chip-btn" type="button">
+                            <span>Chỉnh phụ đề</span>
+                        </button>
+                    </div>
+
+                    <div class="tool-group">
+                        <button id="mark-intro-btn" class="chip-btn" type="button" title="Đặt mốc Bỏ qua giới thiệu tại thời điểm đang xem">
+                            <span data-icon="flag"></span>
+                            <span id="mark-intro-label">Đặt mốc Intro</span>
+                        </button>
+                        <button id="restart-btn" class="chip-btn" type="button">
+                            <span data-icon="restart"></span>
+                            <span>Từ đầu</span>
+                        </button>
+                        <button id="share-time-btn" class="chip-btn" type="button">
+                            <span data-icon="share"></span>
+                            <span>Chia sẻ mốc giờ</span>
+                        </button>
+                        <button id="pip-btn" class="chip-btn" type="button" hidden>
+                            <span data-icon="pip"></span>
+                            <span>PiP</span>
+                        </button>
+                        <button id="save-btn" class="chip-btn" type="button">
+                            <span id="save-icon" data-icon="bookmark"></span>
+                            <span id="save-label">Lưu</span>
+                        </button>
+                        <button id="external-btn" class="chip-btn" type="button">
+                            <span data-icon="external"></span>
+                            <span>VLC / Tải về</span>
+                        </button>
+                    </div>
                 </div>
 
-                <div class="deck-group">
-                    <label for="speed-select" class="mono" style="font-size:12px;color:var(--text-subtle);">Tốc độ</label>
-                    <select id="speed-select" class="speed-select">
-                        <option value="0.75">0.75x</option>
-                        <option value="1" selected>1x</option>
-                        <option value="1.25">1.25x</option>
-                        <option value="1.5">1.5x</option>
-                        <option value="1.75">1.75x</option>
-                        <option value="2">2x</option>
-                    </select>
-
-                    <input id="local-sub-input" type="file" accept=".srt,.vtt" hidden>
-                    <button id="local-sub-btn" class="btn btn-sm" type="button">Phụ đề rời (.srt/.vtt)</button>
-                    <button id="pip-btn" class="btn btn-sm" type="button" hidden>Hình trong hình</button>
-                    <button id="external-btn" class="btn btn-sm" type="button">VLC / Tải về</button>
+                <div id="sub-panel" class="sub-panel" hidden>
+                    <div class="sub-panel-row">
+                        <span class="sub-panel-label">Cỡ chữ phụ đề</span>
+                        <button class="chip-btn sub-size-btn" type="button" data-sub-size="small">Nhỏ</button>
+                        <button class="chip-btn sub-size-btn is-on" type="button" data-sub-size="medium">Vừa</button>
+                        <button class="chip-btn sub-size-btn" type="button" data-sub-size="large">Lớn</button>
+                    </div>
+                    <div class="sub-panel-row">
+                        <span class="sub-panel-label">Đồng bộ thời gian</span>
+                        <button id="sub-earlier-btn" class="btn btn-ghost btn-sm" type="button">-0.5s (Sớm hơn)</button>
+                        <span id="sub-offset-label" class="meta-strong" style="min-width:64px;text-align:center;">0.0s</span>
+                        <button id="sub-later-btn" class="btn btn-ghost btn-sm" type="button">+0.5s (Trễ hơn)</button>
+                        <button id="sub-offset-reset" class="btn btn-ghost btn-sm" type="button">Đặt lại 0s</button>
+                    </div>
                 </div>
-            </div>
 
-            <div id="external-panel" class="external-panel" hidden>
-                <div id="external-note" class="notice-desc">
-                    Dùng liên kết stream trực tiếp cho VLC, IINA, PotPlayer hoặc Infuse nếu tệp dùng âm thanh AC3/DTS hoặc codec trình duyệt không hỗ trợ.
+                <div id="external-panel" class="external-panel" hidden>
+                    <p id="external-note" class="external-note">
+                        Nếu video có âm thanh AC3/DTS hoặc định dạng MKV không phát được trên trình duyệt, hãy sao chép liên kết bên dưới để mở bằng VLC, IINA hoặc PotPlayer.
+                    </p>
+                    <div class="external-row">
+                        <input id="stream-url-input" class="stream-url" type="text" readonly aria-label="Liên kết stream">
+                        <button id="copy-stream-btn" class="btn btn-primary btn-sm" type="button">
+                            <span data-icon="copy"></span>
+                            <span>Sao chép link</span>
+                        </button>
+                        <a id="open-vlc-btn" class="btn btn-ghost btn-sm" href="#">
+                            <span data-icon="external"></span>
+                            <span>Mở VLC</span>
+                        </a>
+                        <a id="download-btn" class="btn btn-ghost btn-sm" href="#">
+                            <span data-icon="download"></span>
+                            <span>Tải file gốc</span>
+                        </a>
+                    </div>
                 </div>
-                <div class="external-row">
-                    <input id="stream-url-input" class="stream-url-input" type="text" readonly>
-                    <button id="copy-stream-btn" class="btn btn-sm btn-accent" type="button">Sao chép link</button>
-                    <a id="open-vlc-btn" class="btn btn-sm" href="#">Mở VLC</a>
-                    <a id="download-file-btn" class="btn btn-sm" href="#">Tải file gốc</a>
-                </div>
-            </div>
-        </section>
+            </section>
+        </main>
 
-        <section id="episodes-panel" class="episodes-panel" hidden>
-            <div class="episodes-panel-head">
+        <aside id="watch-side" class="watch-side" hidden>
+            <div class="side-head">
                 <div>
-                    <h2 id="series-heading" class="section-title"></h2>
-                    <span id="series-ep-summary" class="section-count"></span>
+                    <h2 id="side-series-title" class="side-title"></h2>
+                    <span id="side-summary" class="side-summary"></span>
                 </div>
-                <input id="ep-filter-input" class="ep-filter-input" type="search" placeholder="Lọc tập nhanh..." autocomplete="off">
+                <select id="side-season" class="select side-season" hidden aria-label="Chọn phần"></select>
             </div>
-            <div id="episode-grid" class="episode-grid"></div>
-        </section>
-    </main>
-
-    <div id="shortcuts-modal" class="modal-backdrop" hidden>
-        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
-            <div class="modal-head">
-                <h2 id="shortcuts-title" class="modal-title">Phím tắt trình phát</h2>
-                <button id="close-shortcuts" class="btn btn-sm btn-ghost" type="button">Đóng</button>
+            <div class="side-tools">
+                <input id="side-filter" class="filter-input" type="search" placeholder="Tìm nhanh tập..." autocomplete="off">
             </div>
-            <ul class="shortcut-list">
-                <li class="shortcut-item"><span>Phát / Tạm dừng</span><span class="kbd-group"><kbd>Space</kbd><kbd>K</kbd></span></li>
-                <li class="shortcut-item"><span>Tua lùi / Tua tới 10 giây</span><span class="kbd-group"><kbd>J</kbd><kbd>←</kbd><kbd>→</kbd><kbd>L</kbd></span></li>
-                <li class="shortcut-item"><span>Tăng / Giảm âm lượng</span><span class="kbd-group"><kbd>↑</kbd><kbd>↓</kbd></span></li>
-                <li class="shortcut-item"><span>Tắt / Bật tiếng</span><kbd>M</kbd></li>
-                <li class="shortcut-item"><span>Toàn màn hình</span><kbd>F</kbd></li>
-                <li class="shortcut-item"><span>Chế độ rạp mở rộng</span><kbd>T</kbd></li>
-                <li class="shortcut-item"><span>Hình trong hình (PiP)</span><kbd>P</kbd></li>
-                <li class="shortcut-item"><span>Tập tiếp theo / Tập trước</span><span class="kbd-group"><kbd>N</kbd><kbd>Shift N</kbd></span></li>
-            </ul>
-        </div>
+            <ul id="side-list" class="side-list"></ul>
+        </aside>
     </div>
 
-    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-
     <script id="watch-context" type="application/json">__WATCH_CONTEXT_JSON__</script>
+    <script src="/static/common.js"></script>
     <script src="/static/player.js"></script>
 </body>
 </html>

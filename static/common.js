@@ -197,6 +197,10 @@
         copy: { d: ["M9 9h11v11H9z", "M5 15H4V4h11v1"] },
         trash: { d: ["M4 7h16", "M10 11v6", "M14 11v6", "M6 7l1 13h10l1-13", "M9 7V4h6v3"] },
         list: { d: ["M9 6h12", "M9 12h12", "M9 18h12", "M4 6h.01", "M4 12h.01", "M4 18h.01"] },
+        grid: { d: ["M4 4h7v7H4z", "M13 4h7v7h-7z", "M4 13h7v7H4z", "M13 13h7v7h-7z"] },
+        moon: { d: ["M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"] },
+        clock: { d: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7v5l3 2"] },
+        share: { d: ["M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7", "M16 6l-4-4-4 4", "M12 2v13"] },
         enter: { d: ["M20 5v7a3 3 0 0 1-3 3H5", "m9 11-4 4 4 4"] },
         updown: { d: ["m7 9 5-5 5 5", "m7 15 5 5 5-5"] },
     };
@@ -364,7 +368,7 @@
     function progressState(map, key) {
         const p = map && map[key];
         if (!p) return { status: "new", percent: 0, position: 0, duration: 0, updated_at: 0 };
-        if (p.completed || (p.duration > 0 && p.position === 0 && p.updated_at > 1)) {
+        if (p.completed === true || (p.completed === undefined && p.duration > 0 && p.position === 0 && p.updated_at > 1)) {
             return { status: "done", percent: 100, position: 0, duration: p.duration, updated_at: p.updated_at };
         }
         if (p.position > 5) {

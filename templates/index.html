@@ -3,142 +3,212 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Thư viện phim</title>
+    <title>__SITE_NAME__</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-    <main class="shell">
-        <header class="site-header">
-            <div class="brand-group">
-                <div class="brand-title-row">
-                    <span class="projector-mark" aria-hidden="true"></span>
-                    <h1 class="site-title">Thư viện phim</h1>
-                </div>
-                <p id="library-summary" class="library-stats">Đang tải danh mục...</p>
-            </div>
-            <div class="header-actions">
-                <button id="refresh-btn" class="btn" type="button">
-                    <svg id="refresh-icon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
-                        <path d="M21 3v6h-6"/>
-                    </svg>
-                    <span id="refresh-label">Làm mới thư viện</span>
-                </button>
-                <button id="shortcuts-btn" class="btn btn-ghost" type="button" aria-label="Phím tắt">
-                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <rect x="2" y="5" width="20" height="14" rx="2"/>
-                        <path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 13h6"/>
-                    </svg>
-                    <span>Phím tắt</span>
-                </button>
-            </div>
-        </header>
+    <header id="topnav" class="topnav">
+        <div class="shell topnav-inner">
+            <a class="brand" href="/">
+                <span class="brand-mark" aria-hidden="true"></span>
+                <span>__SITE_NAME__</span>
+            </a>
 
-        <section id="error-banner" class="notice-box is-error" hidden>
-            <h2 class="notice-title">Không kết nối được thư viện Google Drive</h2>
-            <p id="error-detail" class="notice-desc"></p>
-        </section>
+            <nav class="topnav-links" aria-label="Danh mục chính">
+                <a href="/" data-nav="all" class="is-active">Trang chủ</a>
+                <a href="/?kind=movie" data-nav="movie">Phim lẻ</a>
+                <a href="/?kind=series" data-nav="series">Phim bộ</a>
+                <a href="/?saved=1" data-nav="saved">Đã lưu</a>
+            </nav>
 
-        <section id="continue-section" class="continue-section" hidden>
-            <div class="section-header">
-                <h2 class="section-title">Tiếp tục xem</h2>
-                <span id="continue-count" class="section-count"></span>
-            </div>
-            <div id="continue-grid" class="continue-grid"></div>
-        </section>
-
-        <section class="controls-panel" aria-label="Tìm kiếm và lọc phim">
-            <div class="search-sort-row">
-                <div class="search-box">
-                    <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <circle cx="11" cy="11" r="7"/>
-                        <path d="m20 20-3.5-3.5"/>
-                    </svg>
-                    <input id="search-input" class="search-input" type="search" placeholder="Tìm tên phim, tên tập, định dạng..." autocomplete="off">
-                    <span id="search-kbd" class="search-kbd">/</span>
-                    <button id="search-clear" class="search-clear" type="button" hidden>Xóa</button>
-                </div>
-                <select id="sort-select" class="sort-select" aria-label="Sắp xếp theo">
-                    <option value="name">Sắp xếp: Tên tự nhiên (A–Z)</option>
-                    <option value="recent">Sắp xếp: Mới cập nhật</option>
-                    <option value="size">Sắp xếp: Dung lượng lớn nhất</option>
-                </select>
-            </div>
-
-            <div class="filter-bar" role="tablist" aria-label="Bộ lọc danh mục">
-                <button class="filter-pill is-active" type="button" data-filter="all">
-                    <span>Tất cả</span>
-                    <span id="count-all" class="pill-count">0</span>
+            <div class="topnav-actions">
+                <button class="search-trigger" type="button" data-action="palette" aria-label="Tìm phim hoặc tập">
+                    <span data-icon="search"></span>
+                    <span>Tìm phim, tập...</span>
+                    <kbd>/</kbd>
                 </button>
-                <button class="filter-pill" type="button" data-filter="movies">
-                    <span>Phim lẻ</span>
-                    <span id="count-movies" class="pill-count">0</span>
+                <button id="refresh-btn" class="icon-btn" type="button" title="Làm mới thư viện Google Drive" aria-label="Làm mới thư viện">
+                    <span data-icon="refresh"></span>
                 </button>
-                <button class="filter-pill" type="button" data-filter="series">
-                    <span>Phim bộ</span>
-                    <span id="count-series" class="pill-count">0</span>
+                <button class="icon-btn" type="button" data-action="settings" title="Cài đặt & Đồng bộ" aria-label="Cài đặt">
+                    <span data-icon="settings"></span>
                 </button>
-                <button class="filter-pill" type="button" data-filter="watching">
-                    <span>Đang xem</span>
-                    <span id="count-watching" class="pill-count">0</span>
-                </button>
-                <button class="filter-pill" type="button" data-filter="saved">
-                    <span>Đã lưu</span>
-                    <span id="count-saved" class="pill-count">0</span>
+                <button class="icon-btn" type="button" data-action="shortcuts" title="Phím tắt (?)" aria-label="Phím tắt">
+                    <span data-icon="keyboard"></span>
                 </button>
             </div>
-        </section>
-
-        <section id="movies-section" class="catalogue-section">
-            <div class="section-header">
-                <h2 class="section-title">Phim lẻ</h2>
-                <span id="movies-visible-count" class="section-count"></span>
-            </div>
-            <ul id="movies-list" class="ledger-list"></ul>
-        </section>
-
-        <section id="series-section" class="catalogue-section">
-            <div class="section-header">
-                <h2 class="section-title">Phim bộ</h2>
-                <span id="series-visible-count" class="section-count"></span>
-            </div>
-            <ul id="series-list" class="series-stack"></ul>
-        </section>
-
-        <div id="empty-results" class="empty-state" hidden>
-            <p id="empty-message">Không tìm thấy phim hoặc tập phù hợp.</p>
-            <button id="reset-filters-btn" class="btn btn-sm" type="button">Đặt lại bộ lọc</button>
         </div>
+    </header>
 
-        <footer class="site-footer">
-            <span>Đồng bộ trực tiếp từ Google Drive với bộ nhớ đệm phân mảnh 8 MB</span>
-            <a class="footer-link" href="/health">Trạng thái máy chủ</a>
-        </footer>
-    </main>
-
-    <div id="shortcuts-modal" class="modal-backdrop" hidden>
-        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
-            <div class="modal-head">
-                <h2 id="shortcuts-title" class="modal-title">Phím tắt nhanh</h2>
-                <button id="close-shortcuts" class="btn btn-sm btn-ghost" type="button">Đóng</button>
-            </div>
-            <ul class="shortcut-list">
-                <li class="shortcut-item"><span>Đặt con trỏ vào ô tìm kiếm</span><span class="kbd-group"><kbd>/</kbd><kbd>Ctrl K</kbd></span></li>
-                <li class="shortcut-item"><span>Xóa tìm kiếm hoặc đóng hộp thoại</span><kbd>Esc</kbd></li>
-                <li class="shortcut-item"><span>Trong trình phát: Phát / Tạm dừng</span><span class="kbd-group"><kbd>Space</kbd><kbd>K</kbd></span></li>
-                <li class="shortcut-item"><span>Trong trình phát: Tua lùi / tới 10 giây</span><span class="kbd-group"><kbd>J</kbd><kbd>L</kbd></span></li>
-                <li class="shortcut-item"><span>Trong trình phát: Toàn màn hình / Chế độ rạp</span><span class="kbd-group"><kbd>F</kbd><kbd>T</kbd></span></li>
-                <li class="shortcut-item"><span>Trong trình phát: Tập tiếp theo / Tập trước</span><span class="kbd-group"><kbd>N</kbd><kbd>Shift N</kbd></span></li>
-            </ul>
+    <div id="error-wrap" class="shell" hidden>
+        <div class="notice is-error">
+            <h2 class="notice-title">Chưa kết nối được Google Drive</h2>
+            <p id="error-text" class="notice-text"></p>
         </div>
     </div>
 
-    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <section id="hero" class="hero" hidden>
+        <div id="hero-media" class="hero-media"></div>
+        <div class="shell hero-inner">
+            <div class="hero-content">
+                <div id="hero-reason" class="hero-reason" hidden></div>
+                <h1 id="hero-title" class="hero-title"></h1>
+                <p id="hero-alt" class="hero-alt" hidden></p>
+                <div id="hero-meta" class="meta-line"></div>
+                <p id="hero-overview" class="hero-overview" hidden></p>
+                <div id="hero-progress" class="hero-progress" hidden>
+                    <div class="bar"><i id="hero-progress-bar"></i></div>
+                    <span id="hero-progress-text"></span>
+                </div>
+                <div class="hero-actions">
+                    <a id="hero-play" class="btn btn-primary btn-lg" href="#">
+                        <span data-icon="play"></span>
+                        <span id="hero-play-label">Phát phim</span>
+                    </a>
+                    <a id="hero-detail" class="btn btn-glass btn-lg" href="#">
+                        <span data-icon="info"></span>
+                        <span>Chi tiết</span>
+                    </a>
+                    <button id="hero-save" class="btn btn-glass btn-lg" type="button">
+                        <span id="hero-save-icon" data-icon="bookmark"></span>
+                        <span id="hero-save-label">Lưu</span>
+                    </button>
+                    <button id="hero-shuffle" class="btn btn-ghost btn-lg" type="button" title="Chọn ngẫu nhiên một phim để xem">
+                        <span data-icon="shuffle"></span>
+                        <span>Ngẫu nhiên</span>
+                    </button>
+                </div>
+                <div id="hero-switcher" class="hero-switcher" hidden></div>
+            </div>
+            <div id="hero-poster" class="hero-poster"></div>
+        </div>
+    </section>
+
+    <main class="shell home-main">
+        <section id="onboard" class="onboard" hidden>
+            <div>
+                <h1>Thư mục Drive đang trống</h1>
+                <p>Hãy tải phim lên thư mục Google Drive đã liên kết, sau đó bấm nút làm mới ở góc trên. Để tự động hiển thị bìa phim và mô tả tiếng Việt đẹp mắt, bạn có thể đặt ảnh bìa trực tiếp cùng thư mục hoặc gắn biến môi trường <code>TMDB_API_KEY</code> trên Railway.</p>
+                <div class="hero-actions">
+                    <button id="onboard-refresh" class="btn btn-primary" type="button">
+                        <span data-icon="refresh"></span>
+                        <span>Quét lại Google Drive</span>
+                    </button>
+                </div>
+            </div>
+            <pre class="folder-tree"><b>Videos Streaming/</b>
+├── Ten Phim Le (2024).mp4
+├── <b>Ten Phim Le (2024)-poster.jpg</b>   <i>← Bìa phim (tùy chọn)</i>
+├── Ten Phim Le (2024).vi.srt        <i>← Phụ đề tự động</i>
+└── <b>Ten Phim Bo/</b>
+    ├── <b>poster.jpg</b>                   <i>← Bìa phim bộ</i>
+    ├── <b>backdrop.jpg</b>                 <i>← Ảnh nền rộng</i>
+    ├── <b>info.json</b>                    <i>← Tóm tắt, thể loại, mốc intro</i>
+    └── Season 1/
+        ├── Tap 01.mp4
+        └── Tap 01.vi.srt</pre>
+        </section>
+
+        <section id="continue-section" class="section" hidden>
+            <div class="section-head">
+                <div>
+                    <h2 class="section-title">Tiếp tục xem</h2>
+                    <p id="continue-note" class="section-note"></p>
+                </div>
+                <div class="rail-arrows">
+                    <button class="icon-btn" type="button" data-rail-prev="continue-rail" aria-label="Cuộn trái"><span data-icon="chevronLeft"></span></button>
+                    <button class="icon-btn" type="button" data-rail-next="continue-rail" aria-label="Cuộn phải"><span data-icon="chevronRight"></span></button>
+                </div>
+            </div>
+            <div id="continue-rail" class="rail-track is-landscape"></div>
+        </section>
+
+        <section id="recent-section" class="section" hidden>
+            <div class="section-head">
+                <div>
+                    <h2 class="section-title">Mới cập nhật</h2>
+                    <p class="section-note">Các phim và tập vừa được thêm lên Google Drive</p>
+                </div>
+                <div class="rail-arrows">
+                    <button class="icon-btn" type="button" data-rail-prev="recent-rail" aria-label="Cuộn trái"><span data-icon="chevronLeft"></span></button>
+                    <button class="icon-btn" type="button" data-rail-next="recent-rail" aria-label="Cuộn phải"><span data-icon="chevronRight"></span></button>
+                </div>
+            </div>
+            <div id="recent-rail" class="rail-track is-posters"></div>
+        </section>
+
+        <section id="watchlist-section" class="section" hidden>
+            <div class="section-head">
+                <div>
+                    <h2 class="section-title">Danh sách của bạn</h2>
+                    <p id="watchlist-note" class="section-note"></p>
+                </div>
+                <div class="rail-arrows">
+                    <button class="icon-btn" type="button" data-rail-prev="watchlist-rail" aria-label="Cuộn trái"><span data-icon="chevronLeft"></span></button>
+                    <button class="icon-btn" type="button" data-rail-next="watchlist-rail" aria-label="Cuộn phải"><span data-icon="chevronRight"></span></button>
+                </div>
+            </div>
+            <div id="watchlist-rail" class="rail-track is-posters"></div>
+        </section>
+
+        <section id="catalog-section" class="section" hidden>
+            <div class="catalog-head">
+                <div>
+                    <h2 class="section-title">Kho phim</h2>
+                    <p id="catalog-summary" class="section-note"></p>
+                </div>
+                <div class="catalog-tools">
+                    <div class="segmented" role="tablist" aria-label="Lọc danh mục">
+                        <button type="button" class="is-active" data-filter="all">Tất cả <span id="f-all" class="count">0</span></button>
+                        <button type="button" data-filter="movie">Phim lẻ <span id="f-movie" class="count">0</span></button>
+                        <button type="button" data-filter="series">Phim bộ <span id="f-series" class="count">0</span></button>
+                        <button type="button" data-filter="watching">Đang xem <span id="f-watching" class="count">0</span></button>
+                        <button type="button" data-filter="unwatched">Chưa xem <span id="f-unwatched" class="count">0</span></button>
+                        <button type="button" data-filter="saved">Đã lưu <span id="f-saved" class="count">0</span></button>
+                    </div>
+
+                    <select id="sort-select" class="select" aria-label="Sắp xếp danh mục">
+                        <option value="recent">Mới cập nhật</option>
+                        <option value="name">Tên A–Z</option>
+                        <option value="rating">Điểm cao nhất</option>
+                        <option value="size">Dung lượng lớn nhất</option>
+                    </select>
+
+                    <div class="view-toggle" role="group" aria-label="Kiểu hiển thị">
+                        <button id="view-grid-btn" type="button" class="is-active" title="Hiển thị lưới bìa phim" aria-label="Lưới bìa">
+                            <span data-icon="grid"></span>
+                        </button>
+                        <button id="view-list-btn" type="button" title="Hiển thị danh sách gọn" aria-label="Danh sách">
+                            <span data-icon="list"></span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div id="genre-chips" class="genre-chips" hidden></div>
+            <div id="catalog-grid" class="poster-grid"></div>
+            <div id="catalog-list" class="catalog-list" hidden></div>
+
+            <div id="catalog-empty" class="empty" hidden>
+                <h3 class="empty-title">Không tìm thấy phim phù hợp</h3>
+                <p>Thử đổi bộ lọc thể loại hoặc trạng thái xem khác.</p>
+                <button id="reset-catalog" class="btn btn-ghost" type="button">Xem tất cả phim</button>
+            </div>
+        </section>
+    </main>
+
+    <footer class="site-footer">
+        <div class="shell">
+            <span>__SITE_NAME__ — Phát trực tiếp từ Google Drive với bộ nhớ đệm phân mảnh 8 MB</span>
+            <a href="/health">Trạng thái máy chủ</a>
+        </div>
+    </footer>
 
     <script id="initial-library" type="application/json">__INITIAL_LIBRARY_JSON__</script>
+    <script src="/static/common.js"></script>
     <script src="/static/library.js"></script>
 </body>
 </html>
