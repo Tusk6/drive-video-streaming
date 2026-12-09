@@ -53,7 +53,11 @@
 
         clear(heroMedia);
         const bgSrc = title.backdrop || title.poster;
-        if (bgSrc) heroMedia.appendChild(el("img", { src: bgSrc, alt: "" }));
+        if (bgSrc) {
+            const bgImg = el("img", { src: bgSrc, alt: "" });
+            bgImg.addEventListener("error", function () { bgImg.remove(); }, { once: true });
+            heroMedia.appendChild(bgImg);
+        }
 
         clear(titlePoster);
         titlePoster.appendChild(RN.art(title.poster || title.backdrop, title.title, { eager: true, alt: title.title }));

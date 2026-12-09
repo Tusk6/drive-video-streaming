@@ -2,6 +2,7 @@
     "use strict";
 
     const RN = window.RN;
+    if (!RN) return;
     const el = RN.el;
     const clear = RN.clear;
     const VIEW_MODE_KEY = "rn_catalog_view_mode";
@@ -172,7 +173,9 @@
         clear(heroMedia);
         const bgSrc = t.backdrop || t.poster;
         if (bgSrc) {
-            heroMedia.appendChild(el("img", { src: bgSrc, alt: "" }));
+            const bgImg = el("img", { src: bgSrc, alt: "" });
+            bgImg.addEventListener("error", function () { bgImg.remove(); }, { once: true });
+            heroMedia.appendChild(bgImg);
         }
 
         clear(heroPoster);
@@ -344,18 +347,16 @@
         }, RN.icon(saved ? "bookmarkFill" : "bookmark"));
 
         const action = RN.playAction(title, progressMap);
-        return el("a", { class: "catalog-row", href: "/title/" + title.key }, [
-            el("div", { class: "catalog-row-thumb" }, RN.art(title.poster || title.backdrop, title.title)),
-            el("div", { class: "catalog-row-main" }, [
-                el("div", { class: "catalog-row-title", text: title.title }),
-                el("div", { class: "catalog-row-meta meta-line" }, meta),
+        return el("div", { class: "catalog-row" }, [
+            el("a", { class: "catalog-row-link", href: "/title/" + title.key }, [
+                el("div", { class: "catalog-row-thumb" }, RN.art(title.poster || title.backdrop, title.title)),
+                el("div", { class: "catalog-row-main" }, [
+                    el("div", { class: "catalog-row-title", text: title.title }),
+                    el("div", { class: "catalog-row-meta meta-line" }, meta),
+                ]),
             ]),
             el("div", { class: "catalog-row-aside" }, [
-                el("a", {
-                    class: "btn btn-ghost btn-sm",
-                    href: action.href,
-                    onclick: function (e) { e.stopPropagation(); },
-                }, [RN.icon("play"), action.label]),
+                el("a", { class: "btn btn-ghost btn-sm", href: action.href }, [RN.icon("play"), action.label]),
                 saveBtn,
             ]),
         ]);
@@ -671,11 +672,11 @@
         const isEmptyLibrary = !allTitles().length && !hasError;
         onboardSection.hidden = !isEmptyLibrary;
 
-        renderHero();
-        renderContinueRail();
-        renderRecentRail();
-        renderWatchlistRail();
-        renderCatalog();
+        try { renderHero(); } catch (_err) {}
+        try { renderContinueRail(); } catch (_err) {}
+        try { renderRecentRail(); } catch (_err) {}
+        try { renderWatchlistRail(); } catch (_err) {}
+        try { renderCatalog(); } catch (_err) {}
     }
 
     /* Events --------------------------------------------------------------- */

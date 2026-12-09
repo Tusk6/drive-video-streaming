@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import weakref
@@ -59,6 +60,16 @@ BACKDROP_NAMES = {"backdrop", "fanart", "background", "banner"}
 INFO_NAMES = {"info.json", "metadata.json"}
 THUMB_WIDTHS = {480, 1280}
 FOLDER_MIME = "application/vnd.google-apps.folder"
+SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+AUX_SUBFOLDER_NAMES = {"subs", "sub", "subtitles", "subtitle", "artwork", "art", "extras", "extra", "sample", "samples", "ost", ".git", "__macosx"}
+EXT_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".ts": "video/mp2t",
+}
 CACHE_ADMIN_TOKEN = os.getenv("CACHE_ADMIN_TOKEN", "").strip()
 
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
@@ -71,8 +82,9 @@ META_TTL_ERROR = 3600
 
 DRIVE_FIELDS = (
     "files(id,name,mimeType,size,modifiedTime,thumbnailLink,hasThumbnail,"
-    "videoMediaMetadata(width,height,durationMillis))"
+    "videoMediaMetadata,shortcutDetails)"
 )
+SIMPLE_DRIVE_FIELDS = "files(id,name,mimeType,size,modifiedTime)"
 
 LANGUAGE_LABELS = {
     "vi": ("Tiếng Việt", "vi"),
@@ -92,7 +104,7 @@ LANGUAGE_LABELS = {
     "es": ("Español", "es"),
 }
 
-YEAR_PATTERN = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)")
+YEAR_PATTERN = re.compile(r"(?<!\d)(19\d{2}|20[0-3]\d)(?!\d)")
 QUALITY_PATTERN = re.compile(
     r"(?<![\w])(2160p|1080p|720p|576p|480p|4k|uhd|hdr10\+?|hdr|dolby ?vision|bluray|blu-ray|bdrip|brrip|"
     r"web-?dl|webrip|hdrip|dvdrip|hdtv|x26[45]|h ?26[45]|hevc|aac\d?|ac3|eac3|dts(?:-hd)?|ddp?\d?|"
@@ -154,11 +166,28 @@ enrich_pending = False
 
 executor = ThreadPoolExecutor(max_workers=PREFETCH_WORKERS)
 enrich_executor = ThreadPoolExecutor(max_workers=1)
+scan_executor = ThreadPoolExecutor(max_workers=4)
 
 
 # ---------------------------------------------------------------------------
 # Storage
 # ---------------------------------------------------------------------------
+
+def _activate_data_dir(target_dir: Path):
+    global DATA_DIR, CACHE_DIR, SUBTITLE_CACHE_DIR, IMAGE_CACHE_DIR, DB_FILE
+    DATA_DIR = target_dir
+    CACHE_DIR = DATA_DIR / "cache"
+    SUBTITLE_CACHE_DIR = CACHE_DIR / "_subtitles"
+    IMAGE_CACHE_DIR = DATA_DIR / "images"
+    DB_FILE = DATA_DIR / "progress.db"
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    SUBTITLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    probe = DATA_DIR / ".write_probe"
+    probe.write_bytes(b"ok")
+    probe.unlink(missing_ok=True)
+
 
 def ensure_storage():
     global storage_initialized
@@ -167,10 +196,11 @@ def ensure_storage():
     with storage_lock:
         if storage_initialized:
             return
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        SUBTITLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            _activate_data_dir(DATA_DIR)
+        except OSError:
+            fallback = Path(tempfile.gettempdir()) / "drive-video-streaming"
+            _activate_data_dir(fallback)
         init_db()
         load_title_meta()
         storage_initialized = True
@@ -183,8 +213,11 @@ def db_connect():
 def init_db():
     connection = db_connect()
     try:
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA synchronous=NORMAL")
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            pass
         connection.execute(
             "CREATE TABLE IF NOT EXISTS progress ("
             "viewer_id TEXT NOT NULL, "
@@ -313,26 +346,63 @@ def drive_headers(extra=None):
     return headers
 
 
-def drive_list(query, fields):
+def _extract_drive_error(response):
+    try:
+        payload = response.json()
+        err = payload.get("error") or {}
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+    except Exception:
+        pass
+    return f"HTTP {response.status_code}"
+
+
+def _drive_list_once(query, fields, use_order=True, page_size=200):
     page_token = None
     items = []
     while True:
-        response = get_session().get(
-            "https://www.googleapis.com/drive/v3/files",
-            params={
-                "q": query,
-                "spaces": "drive",
-                "pageSize": 1000,
-                "orderBy": "name_natural",
-                "fields": fields + ",nextPageToken",
-                "pageToken": page_token,
-            },
-            headers=drive_headers(),
-            timeout=(10, 30),
-        )
+        params = {
+            "q": query,
+            "spaces": "drive",
+            "pageSize": page_size,
+            "fields": fields + ",nextPageToken",
+            "pageToken": page_token,
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        if use_order:
+            params["orderBy"] = "name_natural"
+
+        last_exc = None
+        response = None
+        for attempt in range(3):
+            try:
+                response = get_session().get(
+                    "https://www.googleapis.com/drive/v3/files",
+                    params=params,
+                    headers=drive_headers(),
+                    timeout=(10, 30),
+                )
+            except requests.RequestException as exc:
+                last_exc = exc
+                time.sleep(0.4 * (attempt + 1))
+                continue
+
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                response.close()
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            break
+
+        if response is None:
+            raise HTTPException(status_code=502, detail=f"Không kết nối được Google Drive: {last_exc}")
+
         if response.status_code != 200:
+            reason = _extract_drive_error(response)
+            status = response.status_code
             response.close()
-            raise HTTPException(status_code=502, detail="Google Drive library listing failed")
+            raise HTTPException(status_code=502, detail=f"Google Drive API lỗi ({status}): {reason}")
+
         data = response.json()
         response.close()
         items.extend(data.get("files", []))
@@ -340,6 +410,15 @@ def drive_list(query, fields):
         if not page_token:
             break
     return items
+
+
+def drive_list(query, fields=DRIVE_FIELDS):
+    try:
+        return _drive_list_once(query, fields, use_order=True, page_size=200)
+    except HTTPException:
+        if fields != SIMPLE_DRIVE_FIELDS:
+            return _drive_list_once(query, SIMPLE_DRIVE_FIELDS, use_order=False, page_size=200)
+        raise
 
 
 def fetch_limited(url, headers=None, params=None, limit=MAX_IMAGE_BYTES, timeout=(10, 30)):
@@ -443,9 +522,24 @@ def is_subtitle_file(item):
     return item.get("mimeType") != FOLDER_MIME and file_ext(item) in SUBTITLE_EXTENSIONS
 
 
+def resolve_shortcut_item(item):
+    if item.get("mimeType") != SHORTCUT_MIME:
+        return item
+    details = item.get("shortcutDetails") or {}
+    target_id = details.get("targetId")
+    target_mime = details.get("targetMimeType")
+    if not target_id or not target_mime:
+        return item
+    resolved = dict(item)
+    resolved["id"] = target_id
+    resolved["mimeType"] = target_mime
+    return resolved
+
+
 def classify_items(items):
     groups = {"folders": [], "videos": [], "subs": [], "images": [], "json": []}
-    for item in items:
+    for raw_item in items:
+        item = resolve_shortcut_item(raw_item)
         if item.get("mimeType") == FOLDER_MIME:
             groups["folders"].append(item)
             continue
@@ -612,6 +706,69 @@ def find_info_file(json_files, names):
     return None
 
 
+def _scan_series_folder(folder):
+    series_key = make_key("series:" + folder["id"])
+    series_meta = {"id": folder["id"], "name": folder["name"], "key": series_key}
+    local_images = {}
+    local_subs = {}
+
+    try:
+        children = classify_items(drive_list(f"'{folder['id']}' in parents and trashed = false", DRIVE_FIELDS))
+    except HTTPException:
+        return None, {}, {}
+
+    episodes = [
+        build_video_entry(item, "episode", local_images, children["images"], series_info=series_meta)
+        for item in children["videos"]
+    ]
+    attach_subtitles(episodes, children["subs"], local_subs)
+    episodes.sort(key=lambda item: natural_sort_key(item["name"]))
+
+    # One nested season level: Series / Season 1 / E01.mp4 (isolated per subfolder)
+    subfolders = [
+        sf for sf in children["folders"]
+        if sf.get("name", "").strip().casefold() not in AUX_SUBFOLDER_NAMES
+    ]
+    for season_folder in sorted(subfolders, key=lambda item: natural_sort_key(item["name"])):
+        try:
+            season = classify_items(
+                drive_list(f"'{season_folder['id']}' in parents and trashed = false", DRIVE_FIELDS)
+            )
+        except HTTPException:
+            continue
+        season_eps = [
+            build_video_entry(
+                item, "episode", local_images, season["images"],
+                series_info=series_meta, season_name=season_folder["name"],
+            )
+            for item in season["videos"]
+        ]
+        attach_subtitles(season_eps, season["subs"], local_subs)
+        season_eps.sort(key=lambda item: natural_sort_key(item["name"]))
+        episodes.extend(season_eps)
+
+    if not episodes:
+        return None, {}, {}
+
+    title, year = clean_title(folder["name"], strip_ext=False)
+    latest = max([folder.get("modifiedTime", "")] + [ep.get("modified_time", "") for ep in episodes])
+    series_entry = {
+        "key": series_key,
+        "kind": "series",
+        "name": folder["name"],
+        "title": title,
+        "year": year,
+        "id": folder["id"],
+        "modified_time": latest,
+        "total_size": sum(ep["size"] for ep in episodes),
+        "episodes": episodes,
+        "poster_img": register_file_image(local_images, find_named_image(children["images"], POSTER_NAMES)),
+        "backdrop_img": register_file_image(local_images, find_named_image(children["images"], BACKDROP_NAMES)),
+        "info_file": find_info_file(children["json"], INFO_NAMES),
+    }
+    return series_entry, local_images, local_subs
+
+
 def build_library(force=False):
     global library_cache, library_cache_time
     now = time.time()
@@ -623,7 +780,15 @@ def build_library(force=False):
         if not force and library_cache is not None and now - library_cache_time < LIBRARY_TTL:
             return library_cache
 
-        root = classify_items(drive_list(f"'{DRIVE_ROOT_FOLDER_ID}' in parents and trashed = false", DRIVE_FIELDS))
+        try:
+            root = classify_items(drive_list(f"'{DRIVE_ROOT_FOLDER_ID}' in parents and trashed = false", DRIVE_FIELDS))
+        except HTTPException:
+            # Stale-if-error: keep existing library live during transient Drive hiccups.
+            if not force and library_cache is not None:
+                library_cache_time = time.time() - (LIBRARY_TTL - 15)
+                return library_cache
+            raise
+
         images = {}
         subtitles_by_key = {}
 
@@ -640,54 +805,16 @@ def build_library(force=False):
         attach_subtitles(movies, root["subs"], subtitles_by_key)
         movies.sort(key=lambda item: natural_sort_key(item["name"]))
 
+        sorted_folders = sorted(root["folders"], key=lambda item: natural_sort_key(item["name"]))
         series = []
-        for folder in sorted(root["folders"], key=lambda item: natural_sort_key(item["name"])):
-            series_key = make_key("series:" + folder["id"])
-            series_meta = {"id": folder["id"], "name": folder["name"], "key": series_key}
-            children = classify_items(drive_list(f"'{folder['id']}' in parents and trashed = false", DRIVE_FIELDS))
-
-            episodes = [
-                build_video_entry(item, "episode", images, children["images"], series_info=series_meta)
-                for item in children["videos"]
-            ]
-            attach_subtitles(episodes, children["subs"], subtitles_by_key)
-            episodes.sort(key=lambda item: natural_sort_key(item["name"]))
-
-            # One nested season level: Series / Season 1 / E01.mp4
-            for season_folder in sorted(children["folders"], key=lambda item: natural_sort_key(item["name"])):
-                season = classify_items(
-                    drive_list(f"'{season_folder['id']}' in parents and trashed = false", DRIVE_FIELDS)
-                )
-                season_eps = [
-                    build_video_entry(
-                        item, "episode", images, season["images"],
-                        series_info=series_meta, season_name=season_folder["name"],
-                    )
-                    for item in season["videos"]
-                ]
-                attach_subtitles(season_eps, season["subs"], subtitles_by_key)
-                season_eps.sort(key=lambda item: natural_sort_key(item["name"]))
-                episodes.extend(season_eps)
-
-            if not episodes:
-                continue
-
-            title, year = clean_title(folder["name"], strip_ext=False)
-            latest = max([folder.get("modifiedTime", "")] + [ep.get("modified_time", "") for ep in episodes])
-            series.append({
-                "key": series_key,
-                "kind": "series",
-                "name": folder["name"],
-                "title": title,
-                "year": year,
-                "id": folder["id"],
-                "modified_time": latest,
-                "total_size": sum(ep["size"] for ep in episodes),
-                "episodes": episodes,
-                "poster_img": register_file_image(images, find_named_image(children["images"], POSTER_NAMES)),
-                "backdrop_img": register_file_image(images, find_named_image(children["images"], BACKDROP_NAMES)),
-                "info_file": find_info_file(children["json"], INFO_NAMES),
-            })
+        if sorted_folders:
+            results = list(scan_executor.map(_scan_series_folder, sorted_folders))
+            for series_entry, folder_imgs, folder_subs in results:
+                if series_entry is None:
+                    continue
+                images.update(folder_imgs)
+                subtitles_by_key.update(folder_subs)
+                series.append(series_entry)
 
         by_key = {}
         titles_by_key = {}
@@ -813,7 +940,10 @@ def sanitize_info(raw):
 
 def fetch_info_json(file_id):
     data, status = fetch_limited(
-        DRIVE_FILES_URL + file_id, headers=drive_headers(), params={"alt": "media"}, limit=MAX_INFO_BYTES
+        DRIVE_FILES_URL + file_id,
+        headers=drive_headers(),
+        params={"alt": "media", "supportsAllDrives": "true", "acknowledgeAbuse": "true"},
+        limit=MAX_INFO_BYTES,
     )
     if data is None:
         raise RuntimeError(f"info.json download failed ({status})")
@@ -1008,11 +1138,14 @@ def all_public_titles(library, include_episodes=True):
 
 
 def serialize_public_library(library):
+    titles = all_public_titles(library)
     return {
         "site_name": SITE_NAME,
         "refreshed_at": library.get("refreshed_at", int(time.time())),
         "tmdb_enabled": tmdb_enabled(),
-        "titles": all_public_titles(library),
+        "titles": titles,
+        "movies": [t for t in titles if t["kind"] == "movie"],
+        "series": [t for t in titles if t["kind"] == "series"],
     }
 
 
@@ -1056,6 +1189,19 @@ def get_subtitle_meta(sub_key):
     return sub
 
 
+def resolve_video_mime(filename, drive_mime):
+    ext = Path(str(filename or "")).suffix.lower()
+    fallback = EXT_MIME_TYPES.get(ext, "video/mp4")
+    mime = str(drive_mime or "").strip().lower()
+    if not mime or mime in ("application/octet-stream", "binary/octet-stream"):
+        return fallback
+    if ext in (".mp4", ".m4v", ".mov") and mime in ("video/quicktime", "video/x-m4v"):
+        return "video/mp4"
+    if not mime.startswith("video/"):
+        return fallback
+    return mime
+
+
 def get_metadata(file_id):
     now = time.time()
     with metadata_lock:
@@ -1064,13 +1210,14 @@ def get_metadata(file_id):
             return cached["data"]
     response = get_session().get(
         DRIVE_FILES_URL + file_id,
-        params={"fields": "id,name,size,mimeType"},
+        params={"fields": "id,name,size,mimeType", "supportsAllDrives": "true"},
         headers=drive_headers(),
         timeout=(10, 30),
     )
     if response.status_code != 200:
+        reason = _extract_drive_error(response)
         response.close()
-        raise HTTPException(status_code=502, detail="Google Drive metadata error")
+        raise HTTPException(status_code=502, detail=f"Google Drive metadata error: {reason}")
     data = response.json()
     response.close()
     if "size" not in data:
@@ -1194,7 +1341,7 @@ def download_chunk(file_id, index, file_size):
 
         response = get_session().get(
             DRIVE_FILES_URL + file_id,
-            params={"alt": "media"},
+            params={"alt": "media", "supportsAllDrives": "true", "acknowledgeAbuse": "true"},
             headers=drive_headers({"Range": "bytes=%d-%d" % (start, end)}),
             stream=True,
             timeout=(10, 120),
@@ -1344,16 +1491,51 @@ def store_and_serve_image(path, data):
     return Response(content=data, media_type=media_type, headers=IMAGE_CACHE_HEADERS)
 
 
+def _fetch_thumb_candidates(raw_link, width):
+    if not raw_link:
+        return None
+    resized_s = re.sub(r"=s\d+(?:-[a-z0-9-]+)?$", f"=s{width}", raw_link)
+    resized_w = re.sub(r"=s\d+(?:-[a-z0-9-]+)?$", f"=w{width}", raw_link)
+    seen = []
+    for candidate in (resized_s, raw_link, resized_w):
+        if candidate and candidate not in seen:
+            seen.append(candidate)
+    for url in seen:
+        data, _ = fetch_limited(url, headers=drive_headers())
+        if data and sniff_image_type(data):
+            return data
+        data, _ = fetch_limited(url)
+        if data and sniff_image_type(data):
+            return data
+    return None
+
+
 def download_drive_image(info, width):
     if info["kind"] == "file":
         if info.get("size", 0) > MAX_IMAGE_BYTES:
             raise HTTPException(status_code=413, detail="Image is too large")
-        data, _ = fetch_limited(DRIVE_FILES_URL + info["id"], headers=drive_headers(), params={"alt": "media"})
+        data, _ = fetch_limited(
+            DRIVE_FILES_URL + info["id"],
+            headers=drive_headers(),
+            params={"alt": "media", "supportsAllDrives": "true", "acknowledgeAbuse": "true"},
+        )
     else:
-        link = re.sub(r"=s\d+(?:-[a-z0-9-]+)?$", f"=w{width}", info["link"])
-        data, _ = fetch_limited(link, headers=drive_headers())
-        if data is None:
-            data, _ = fetch_limited(link)
+        data = _fetch_thumb_candidates(info.get("link"), width)
+        if data is None and info.get("id"):
+            # Refresh expired thumbnailLink directly from Google Drive metadata
+            resp = get_session().get(
+                DRIVE_FILES_URL + info["id"],
+                params={"fields": "thumbnailLink", "supportsAllDrives": "true"},
+                headers=drive_headers(),
+                timeout=(10, 20),
+            )
+            fresh_link = None
+            if resp.status_code == 200:
+                fresh_link = (resp.json() or {}).get("thumbnailLink")
+            resp.close()
+            if fresh_link:
+                info["link"] = fresh_link
+                data = _fetch_thumb_candidates(fresh_link, width)
     if data is None:
         raise HTTPException(status_code=502, detail="Image download failed")
     return data
@@ -1363,15 +1545,45 @@ def download_drive_image(info, width):
 # App
 # ---------------------------------------------------------------------------
 
+def compute_asset_version():
+    hasher = hashlib.sha256()
+    if STATIC_DIR.exists():
+        for path in sorted(STATIC_DIR.glob("*")):
+            if path.is_file():
+                hasher.update(path.name.encode("utf-8"))
+                hasher.update(path.read_bytes())
+    return hasher.hexdigest()[:10]
+
+
+ASSET_VERSION = compute_asset_version()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_storage()
     yield
     executor.shutdown(wait=False)
     enrich_executor.shutdown(wait=False)
+    scan_executor.shutdown(wait=False)
 
 
 app = FastAPI(title="Drive Video Streaming", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def cache_control_middleware(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith("/static/"):
+        if request.query_params.get("v") == ASSET_VERSION:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    elif "text/html" in response.headers.get("content-type", ""):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
+
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -1411,7 +1623,10 @@ def fetch_subtitle_vtt(sub_meta):
     if sub_meta.get("size", 0) > MAX_SUBTITLE_BYTES:
         raise HTTPException(status_code=413, detail="Subtitle file is too large")
     raw, _ = fetch_limited(
-        DRIVE_FILES_URL + sub_meta["id"], headers=drive_headers(), params={"alt": "media"}, limit=MAX_SUBTITLE_BYTES
+        DRIVE_FILES_URL + sub_meta["id"],
+        headers=drive_headers(),
+        params={"alt": "media", "supportsAllDrives": "true", "acknowledgeAbuse": "true"},
+        limit=MAX_SUBTITLE_BYTES,
     )
     if raw is None:
         raise HTTPException(status_code=502, detail="Google Drive subtitle download failed")
@@ -1441,7 +1656,11 @@ def safe_text(value):
 
 def render_template(template_name, replacements, status_code=200):
     content = (TEMPLATES_DIR / template_name).read_text(encoding="utf-8")
-    replacements = {"__SITE_NAME__": safe_text(SITE_NAME), **replacements}
+    replacements = {
+        "__SITE_NAME__": safe_text(SITE_NAME),
+        "__ASSET_VERSION__": ASSET_VERSION,
+        **replacements,
+    }
     for placeholder, value in replacements.items():
         content = content.replace(placeholder, value)
     return HTMLResponse(content, status_code=status_code)
@@ -1698,7 +1917,7 @@ def stream_video(video_key: str, request: Request, download: int = Query(default
     if file_size > 0:
         executor.submit(prefetch, video["id"], start // CHUNK_SIZE, file_size)
 
-    media_type = metadata.get("mimeType") or "video/mp4"
+    media_type = resolve_video_mime(video["name"], metadata.get("mimeType"))
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(0 if file_size <= 0 else end - start + 1),
@@ -1722,7 +1941,7 @@ def head_video(video_key: str):
         headers={
             "Accept-Ranges": "bytes",
             "Content-Length": str(metadata["size"]),
-            "Content-Type": metadata.get("mimeType") or "video/mp4",
+            "Content-Type": resolve_video_mime(video["name"], metadata.get("mimeType")),
         },
     )
 
@@ -1787,6 +2006,36 @@ def watch_page(video_key: str):
     )
 
 
+def _ssr_poster_card(item):
+    title_txt = safe_text(item.get("title") or item.get("name") or "")
+    href = f"/title/{safe_text(item['key'])}"
+    img_src = item.get("poster") or item.get("backdrop")
+    if img_src:
+        art_html = f'<img class="art-img" src="{safe_text(img_src)}" alt="{title_txt}" loading="lazy">'
+    else:
+        h = sum(ord(c) for c in (item.get("title") or "")) % 360
+        h2 = (h + 48) % 360
+        art_html = (
+            f'<div class="art-fallback" style="--h1:{h};--h2:{h2}" aria-hidden="true">'
+            f'<span class="art-fallback-title">{title_txt}</span></div>'
+        )
+    meta_bits = []
+    if item.get("year"):
+        meta_bits.append(f'<span>{safe_text(item["year"])}</span>')
+    if item.get("kind") == "series":
+        meta_bits.append(f'<span>{int(item.get("episode_count", 0))} tập</span>')
+    elif item.get("ext"):
+        meta_bits.append(f'<span>{safe_text(item["ext"])}</span>')
+    meta_html = f'<div class="poster-meta meta-line">{"".join(meta_bits)}</div>' if meta_bits else ""
+    return (
+        f'<article class="poster-card">'
+        f'<a class="poster-link" href="{href}">'
+        f'<div class="poster-frame">{art_html}</div>'
+        f'<div class="poster-info"><div class="poster-title">{title_txt}</div>{meta_html}</div>'
+        f'</a></article>'
+    )
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     try:
@@ -1799,5 +2048,32 @@ def index():
             "refreshed_at": int(time.time()),
             "tmdb_enabled": tmdb_enabled(),
             "titles": [],
+            "movies": [],
+            "series": [],
         }
-    return render_template("index.html", {"__INITIAL_LIBRARY_JSON__": safe_json_for_html(payload)})
+
+    titles = payload.get("titles") or []
+    has_error = payload.get("ok") is False and bool(payload.get("error"))
+    is_empty = not titles and not has_error
+
+    ssr_cards = "".join(_ssr_poster_card(t) for t in titles)
+    m_count = sum(1 for t in titles if t.get("kind") == "movie")
+    s_count = sum(1 for t in titles if t.get("kind") == "series")
+    ep_count = sum(int(t.get("episode_count") or 0) for t in titles)
+    ssr_summary = (
+        f"Hiển thị {len(titles)} tựa phim ({m_count} phim lẻ, {s_count} phim bộ, {ep_count} tập)"
+        if titles else ""
+    )
+
+    return render_template(
+        "index.html",
+        {
+            "__INITIAL_LIBRARY_JSON__": safe_json_for_html(payload),
+            "__ERROR_HIDDEN__": "" if has_error else " hidden",
+            "__ERROR_TEXT__": safe_text(payload.get("error") or ""),
+            "__ONBOARD_HIDDEN__": "" if is_empty else " hidden",
+            "__CATALOG_HIDDEN__": "" if titles else " hidden",
+            "__SSR_SUMMARY__": safe_text(ssr_summary),
+            "__SSR_CATALOG_CARDS__": ssr_cards,
+        },
+    )

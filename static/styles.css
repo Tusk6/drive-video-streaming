@@ -2554,13 +2554,22 @@ body.theater-mode .side-list {
 }
 
 .catalog-row {
-    display: grid;
-    grid-template-columns: 44px minmax(0, 1fr) auto;
+    display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 16px;
     padding: 10px 14px;
     border-bottom: 1px solid var(--line);
     transition: background-color 0.14s;
+}
+
+.catalog-row-link {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr);
+    align-items: center;
+    gap: 16px;
+    min-width: 0;
+    flex: 1;
 }
 
 .catalog-row:last-child {
@@ -2658,8 +2667,8 @@ body.theater-mode .side-list {
 }
 
 @media (max-width: 640px) {
-    .catalog-row {
-        grid-template-columns: 38px minmax(0, 1fr) auto;
+    .catalog-row-link {
+        grid-template-columns: 38px minmax(0, 1fr);
         gap: 12px;
     }
 

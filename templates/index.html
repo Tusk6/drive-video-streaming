@@ -7,7 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="stylesheet" href="/static/styles.css?v=__ASSET_VERSION__">
 </head>
 <body>
     <header id="topnav" class="topnav">
@@ -43,10 +43,10 @@
         </div>
     </header>
 
-    <div id="error-wrap" class="shell" hidden>
+    <div id="error-wrap" class="shell"__ERROR_HIDDEN__>
         <div class="notice is-error">
             <h2 class="notice-title">Chưa kết nối được Google Drive</h2>
-            <p id="error-text" class="notice-text"></p>
+            <p id="error-text" class="notice-text">__ERROR_TEXT__</p>
         </div>
     </div>
 
@@ -88,7 +88,7 @@
     </section>
 
     <main class="shell home-main">
-        <section id="onboard" class="onboard" hidden>
+        <section id="onboard" class="onboard"__ONBOARD_HIDDEN__>
             <div>
                 <h1>Thư mục Drive đang trống</h1>
                 <p>Hãy tải phim lên thư mục Google Drive đã liên kết, sau đó bấm nút làm mới ở góc trên. Để tự động hiển thị bìa phim và mô tả tiếng Việt đẹp mắt, bạn có thể đặt ảnh bìa trực tiếp cùng thư mục hoặc gắn biến môi trường <code>TMDB_API_KEY</code> trên Railway.</p>
@@ -154,11 +154,11 @@
             <div id="watchlist-rail" class="rail-track is-posters"></div>
         </section>
 
-        <section id="catalog-section" class="section" hidden>
+        <section id="catalog-section" class="section"__CATALOG_HIDDEN__>
             <div class="catalog-head">
                 <div>
                     <h2 class="section-title">Kho phim</h2>
-                    <p id="catalog-summary" class="section-note"></p>
+                    <p id="catalog-summary" class="section-note">__SSR_SUMMARY__</p>
                 </div>
                 <div class="catalog-tools">
                     <div class="segmented" role="tablist" aria-label="Lọc danh mục">
@@ -189,7 +189,7 @@
             </div>
 
             <div id="genre-chips" class="genre-chips" hidden></div>
-            <div id="catalog-grid" class="poster-grid"></div>
+            <div id="catalog-grid" class="poster-grid">__SSR_CATALOG_CARDS__</div>
             <div id="catalog-list" class="catalog-list" hidden></div>
 
             <div id="catalog-empty" class="empty" hidden>
@@ -208,7 +208,7 @@
     </footer>
 
     <script id="initial-library" type="application/json">__INITIAL_LIBRARY_JSON__</script>
-    <script src="/static/common.js"></script>
-    <script src="/static/library.js"></script>
+    <script src="/static/common.js?v=__ASSET_VERSION__"></script>
+    <script src="/static/library.js?v=__ASSET_VERSION__"></script>
 </body>
 </html>

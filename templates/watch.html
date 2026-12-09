@@ -7,7 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="stylesheet" href="/static/styles.css?v=__ASSET_VERSION__">
 </head>
 <body class="page-watch">
     <header class="watch-bar">
@@ -39,7 +39,7 @@
     <div id="watch-layout" class="watch-layout">
         <main>
             <section class="stage" aria-label="Trình phát video">
-                <video id="player" controls playsinline preload="metadata" crossorigin="anonymous"></video>
+                <video id="player" controls playsinline preload="metadata"></video>
                 <div id="stage-hud" class="stage-hud" aria-hidden="true"></div>
 
                 <button id="skip-intro-btn" class="skip-intro" type="button" hidden>
@@ -205,7 +205,7 @@
     </div>
 
     <script id="watch-context" type="application/json">__WATCH_CONTEXT_JSON__</script>
-    <script src="/static/common.js"></script>
-    <script src="/static/player.js"></script>
+    <script src="/static/common.js?v=__ASSET_VERSION__"></script>
+    <script src="/static/player.js?v=__ASSET_VERSION__"></script>
 </body>
 </html>
