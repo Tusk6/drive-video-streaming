@@ -204,6 +204,7 @@
         share: { d: ["M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7", "M16 6l-4-4-4 4", "M12 2v13"] },
         edit: { d: ["M12 20h9", "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"] },
         image: { d: ["M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z", "M8.5 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z", "m20 15-5-5L5 21"] },
+        sparkles: { d: ["M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z", "M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z", "M5 16l.7 1.6L7.3 18.3l-1.6.7L5 20.6l-.7-1.6-1.6-.7 1.6-.7L5 16z"] },
         enter: { d: ["M20 5v7a3 3 0 0 1-3 3H5", "m9 11-4 4 4 4"] },
         updown: { d: ["m7 9 5-5 5 5", "m7 15 5 5 5-5"] },
     };
@@ -1355,6 +1356,7 @@
         icon: icon,
         setIcon: setIcon,
         hydrateIcons: hydrateIcons,
+        adminHeaders: adminHeaders,
         hues: hues,
         art: art,
         placeholder: placeholder,

@@ -25,15 +25,19 @@
             </nav>
 
             <div class="topnav-actions">
-                <button class="search-trigger" type="button" data-action="palette" aria-label="Tìm phim hoặc tập">
+                <button class="search-trigger" type="button" data-action="palette" aria-label="Tìm nhanh toàn thư viện">
                     <span data-icon="search"></span>
-                    <span>Tìm phim, tập...</span>
-                    <kbd>/</kbd>
+                    <span>Tìm nhanh phim & tập...</span>
+                    <kbd>Ctrl K</kbd>
                 </button>
-                <button id="refresh-btn" class="icon-btn" type="button" title="Làm mới thư viện Google Drive" aria-label="Làm mới thư viện">
+                <button id="auto-meta-btn" class="chip-btn nav-auto-btn" type="button" title="Tự động tìm ảnh bìa và mô tả cho các phim trong thư viện">
+                    <span id="auto-meta-icon" data-icon="sparkles"></span>
+                    <span id="auto-meta-btn-label">Tự lấy bìa</span>
+                </button>
+                <button id="refresh-btn" class="icon-btn" type="button" title="Quét lại thư mục Google Drive" aria-label="Làm mới thư viện">
                     <span data-icon="refresh"></span>
                 </button>
-                <button class="icon-btn" type="button" data-action="settings" title="Cài đặt & Đồng bộ" aria-label="Cài đặt">
+                <button class="icon-btn" type="button" data-action="settings" title="Cài đặt & Dung lượng" aria-label="Cài đặt">
                     <span data-icon="settings"></span>
                 </button>
                 <button class="icon-btn" type="button" data-action="shortcuts" title="Phím tắt (?)" aria-label="Phím tắt">
@@ -50,9 +54,10 @@
         </div>
     </div>
 
-    <section id="hero" class="hero" hidden>
+    <section id="hero" class="hero hero-friendly" hidden>
         <div id="hero-media" class="hero-media"></div>
         <div class="shell hero-inner">
+            <div id="hero-poster" class="hero-poster"></div>
             <div class="hero-content">
                 <div id="hero-reason" class="hero-reason" hidden></div>
                 <h1 id="hero-title" class="hero-title"></h1>
@@ -66,36 +71,46 @@
                 <div class="hero-actions">
                     <a id="hero-play" class="btn btn-primary btn-lg" href="#">
                         <span data-icon="play"></span>
-                        <span id="hero-play-label">Phát phim</span>
+                        <span id="hero-play-label">Xem ngay</span>
                     </a>
                     <a id="hero-detail" class="btn btn-glass btn-lg" href="#">
                         <span data-icon="info"></span>
-                        <span>Chi tiết</span>
+                        <span id="hero-detail-label">Chi tiết</span>
                     </a>
-                    <button id="hero-save" class="btn btn-glass btn-lg" type="button">
+                    <button id="hero-save" class="btn btn-glass" type="button">
                         <span id="hero-save-icon" data-icon="bookmark"></span>
                         <span id="hero-save-label">Lưu</span>
                     </button>
-                    <button id="hero-edit" class="btn btn-ghost btn-lg" type="button" title="Chỉnh sửa bìa phim và mô tả">
+                    <button id="hero-edit" class="btn btn-ghost" type="button" title="Chỉnh sửa bìa phim và mô tả">
                         <span data-icon="edit"></span>
                         <span>Sửa bìa</span>
                     </button>
-                    <button id="hero-shuffle" class="btn btn-ghost btn-lg" type="button" title="Chọn ngẫu nhiên một phim để xem">
+                    <button id="hero-shuffle" class="btn btn-ghost" type="button" title="Chọn ngẫu nhiên một phim để xem (Phím R)">
                         <span data-icon="shuffle"></span>
-                        <span>Ngẫu nhiên</span>
+                        <span>Xem ngẫu nhiên</span>
                     </button>
                 </div>
                 <div id="hero-switcher" class="hero-switcher" hidden></div>
             </div>
-            <div id="hero-poster" class="hero-poster"></div>
         </div>
     </section>
 
     <main class="shell home-main">
+        <div id="auto-sync-banner" class="auto-sync-banner" hidden>
+            <div class="auto-sync-info">
+                <span class="auto-sync-icon is-spinning" data-icon="refresh"></span>
+                <div>
+                    <strong id="auto-sync-title">Đang tự động tìm bìa & mô tả...</strong>
+                    <span id="auto-sync-sub" class="auto-sync-sub"></span>
+                </div>
+            </div>
+            <div class="bar auto-sync-bar"><i id="auto-sync-fill"></i></div>
+        </div>
+
         <section id="onboard" class="onboard"__ONBOARD_HIDDEN__>
             <div>
                 <h1>Thư mục Drive đang trống</h1>
-                <p>Hãy tải phim lên thư mục Google Drive đã liên kết, sau đó bấm nút làm mới ở góc trên. Để tự động hiển thị bìa phim và mô tả tiếng Việt đẹp mắt, bạn có thể đặt ảnh bìa trực tiếp cùng thư mục hoặc gắn biến môi trường <code>TMDB_API_KEY</code> trên Railway.</p>
+                <p>Hãy tải phim lên thư mục Google Drive đã liên kết rồi bấm nút quét lại bên dưới. Hệ thống sẽ tự động nhận diện tập phim, sắp xếp theo phần và tự động tìm ảnh bìa cùng mô tả cho bạn.</p>
                 <div class="hero-actions">
                     <button id="onboard-refresh" class="btn btn-primary" type="button">
                         <span data-icon="refresh"></span>
@@ -104,16 +119,12 @@
                 </div>
             </div>
             <pre class="folder-tree"><b>Videos Streaming/</b>
-├── Ten Phim Le (2024).mp4
-├── <b>Ten Phim Le (2024)-poster.jpg</b>   <i>← Bìa phim (tùy chọn)</i>
-├── Ten Phim Le (2024).vi.srt        <i>← Phụ đề tự động</i>
-└── <b>Ten Phim Bo/</b>
-    ├── <b>poster.jpg</b>                   <i>← Bìa phim bộ</i>
-    ├── <b>backdrop.jpg</b>                 <i>← Ảnh nền rộng</i>
-    ├── <b>info.json</b>                    <i>← Tóm tắt, thể loại, mốc intro</i>
+├── Mai (2024).mp4                   <i>← Tự động tìm bìa & mô tả</i>
+├── Mai (2024).vi.srt                <i>← Tự động ghép phụ đề</i>
+└── <b>Breaking Bad (2008)/</b>
     └── Season 1/
-        ├── Tap 01.mp4
-        └── Tap 01.vi.srt</pre>
+        ├── S01E01.mp4
+        └── S01E02.mp4</pre>
         </section>
 
         <section id="continue-section" class="section" hidden>
@@ -133,8 +144,8 @@
         <section id="recent-section" class="section" hidden>
             <div class="section-head">
                 <div>
-                    <h2 class="section-title">Mới cập nhật</h2>
-                    <p class="section-note">Các phim và tập vừa được thêm lên Google Drive</p>
+                    <h2 class="section-title">Mới thêm gần đây</h2>
+                    <p class="section-note">Phim lẻ và phim bộ vừa cập nhật trên Google Drive</p>
                 </div>
                 <div class="rail-arrows">
                     <button class="icon-btn" type="button" data-rail-prev="recent-rail" aria-label="Cuộn trái"><span data-icon="chevronLeft"></span></button>
@@ -147,7 +158,7 @@
         <section id="watchlist-section" class="section" hidden>
             <div class="section-head">
                 <div>
-                    <h2 class="section-title">Danh sách của bạn</h2>
+                    <h2 class="section-title">Danh sách yêu thích</h2>
                     <p id="watchlist-note" class="section-note"></p>
                 </div>
                 <div class="rail-arrows">
@@ -159,12 +170,20 @@
         </section>
 
         <section id="catalog-section" class="section"__CATALOG_HIDDEN__>
-            <div class="catalog-head">
-                <div>
-                    <h2 class="section-title">Kho phim</h2>
-                    <p id="catalog-summary" class="section-note">__SSR_SUMMARY__</p>
+            <div class="friendly-toolbar">
+                <div class="friendly-toolbar-top">
+                    <div>
+                        <h2 class="section-title">Tất cả phim trong kho</h2>
+                        <p id="catalog-summary" class="section-note">__SSR_SUMMARY__</p>
+                    </div>
+                    <div class="friendly-search-wrap">
+                        <span class="friendly-search-icon" data-icon="search"></span>
+                        <input id="inline-search" class="friendly-search-input" type="search" placeholder="Lọc nhanh tên phim, tập, thể loại, năm..." autocomplete="off">
+                        <button id="inline-search-clear" class="friendly-search-clear" type="button" hidden>Xóa</button>
+                    </div>
                 </div>
-                <div class="catalog-tools">
+
+                <div class="friendly-toolbar-bottom">
                     <div class="segmented" role="tablist" aria-label="Lọc danh mục">
                         <button type="button" class="is-active" data-filter="all">Tất cả <span id="f-all" class="count">0</span></button>
                         <button type="button" data-filter="movie">Phim lẻ <span id="f-movie" class="count">0</span></button>
@@ -174,39 +193,41 @@
                         <button type="button" data-filter="saved">Đã lưu <span id="f-saved" class="count">0</span></button>
                     </div>
 
-                    <select id="sort-select" class="select" aria-label="Sắp xếp danh mục">
-                        <option value="recent">Mới cập nhật</option>
-                        <option value="name">Tên A–Z</option>
-                        <option value="rating">Điểm cao nhất</option>
-                        <option value="size">Dung lượng lớn nhất</option>
-                    </select>
+                    <div class="catalog-tools">
+                        <select id="sort-select" class="select" aria-label="Sắp xếp danh mục">
+                            <option value="recent">Sắp xếp: Mới cập nhật</option>
+                            <option value="name">Sắp xếp: Tên A–Z</option>
+                            <option value="rating">Sắp xếp: Điểm cao</option>
+                            <option value="size">Sắp xếp: Dung lượng</option>
+                        </select>
 
-                    <div class="view-toggle" role="group" aria-label="Kiểu hiển thị">
-                        <button id="view-grid-btn" type="button" class="is-active" title="Hiển thị lưới bìa phim" aria-label="Lưới bìa">
-                            <span data-icon="grid"></span>
-                        </button>
-                        <button id="view-list-btn" type="button" title="Hiển thị danh sách gọn" aria-label="Danh sách">
-                            <span data-icon="list"></span>
-                        </button>
+                        <div class="view-toggle" role="group" aria-label="Kiểu hiển thị">
+                            <button id="view-grid-btn" type="button" class="is-active" title="Hiển thị lưới bìa phim" aria-label="Lưới bìa">
+                                <span data-icon="grid"></span>
+                            </button>
+                            <button id="view-list-btn" type="button" title="Hiển thị thẻ chi tiết kèm mô tả" aria-label="Thẻ có mô tả">
+                                <span data-icon="list"></span>
+                            </button>
+                        </div>
                     </div>
                 </div>
             </div>
 
             <div id="genre-chips" class="genre-chips" hidden></div>
             <div id="catalog-grid" class="poster-grid">__SSR_CATALOG_CARDS__</div>
-            <div id="catalog-list" class="catalog-list" hidden></div>
+            <div id="catalog-list" class="story-grid" hidden></div>
 
             <div id="catalog-empty" class="empty" hidden>
-                <h3 class="empty-title">Không tìm thấy phim phù hợp</h3>
-                <p>Thử đổi bộ lọc thể loại hoặc trạng thái xem khác.</p>
-                <button id="reset-catalog" class="btn btn-ghost" type="button">Xem tất cả phim</button>
+                <h3 id="empty-heading" class="empty-title">Không tìm thấy phim phù hợp</h3>
+                <p id="empty-desc">Hãy thử từ khóa khác hoặc đặt lại bộ lọc danh mục.</p>
+                <button id="reset-catalog" class="btn btn-ghost" type="button">Đặt lại tìm kiếm & bộ lọc</button>
             </div>
         </section>
     </main>
 
     <footer class="site-footer">
         <div class="shell">
-            <span>__SITE_NAME__ — Phát trực tiếp từ Google Drive với bộ nhớ đệm phân mảnh 8 MB</span>
+            <span>__SITE_NAME__ — Thư viện phim cá nhân kết nối Google Drive</span>
             <a href="/health">Trạng thái máy chủ</a>
         </div>
     </footer>

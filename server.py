@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import unicodedata
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -172,6 +173,10 @@ class TmdbSettingPayload(BaseModel):
     api_key: str = ""
 
 
+class AutoFetchPayload(BaseModel):
+    mode: str = "missing"
+
+
 storage_lock = threading.Lock()
 storage_initialized = False
 
@@ -199,6 +204,14 @@ app_settings = {}
 meta_lock = threading.Lock()
 enrich_guard = threading.Lock()
 enrich_pending = False
+enrich_state = {
+    "running": False,
+    "done": 0,
+    "total": 0,
+    "updated": 0,
+    "current": "",
+    "finished_at": 0,
+}
 
 executor = ThreadPoolExecutor(max_workers=PREFETCH_WORKERS)
 enrich_executor = ThreadPoolExecutor(max_workers=1)
@@ -1149,51 +1162,385 @@ def fetch_info_json(file_id):
     return sanitize_info(json.loads(data.decode("utf-8-sig")))
 
 
+META_SCHEMA_VERSION = 2
+WIKI_USER_AGENT = "RapNhaStream/1.0 (Personal Drive Cinema; +https://railway.app)"
+
+GENRE_VI_MAP = {
+    "action": "Hành động",
+    "action & adventure": "Hành động",
+    "adventure": "Phiêu lưu",
+    "animation": "Hoạt hình",
+    "anime": "Hoạt hình",
+    "biography": "Tiểu sử",
+    "comedy": "Hài",
+    "crime": "Hình sự",
+    "documentary": "Tài liệu",
+    "drama": "Tâm lý",
+    "family": "Gia đình",
+    "kids & family": "Gia đình",
+    "kids": "Thiếu nhi",
+    "fantasy": "Kỳ ảo",
+    "history": "Lịch sử",
+    "horror": "Kinh dị",
+    "music": "Âm nhạc",
+    "musical": "Âm nhạc",
+    "mystery": "Bí ẩn",
+    "romance": "Tình cảm",
+    "sci-fi": "Viễn tưởng",
+    "sci-fi & fantasy": "Viễn tưởng",
+    "science-fiction": "Viễn tưởng",
+    "science fiction": "Viễn tưởng",
+    "supernatural": "Siêu nhiên",
+    "thriller": "Giật gân",
+    "war": "Chiến tranh",
+    "western": "Viễn Tây",
+}
+
+
+def _translate_genres_vi(raw_genres):
+    out = []
+    for g in raw_genres or []:
+        text = str(g or "").strip()
+        if not text:
+            continue
+        mapped = GENRE_VI_MAP.get(text.casefold(), text)
+        if mapped not in out:
+            out.append(mapped)
+    return out[:6]
+
+
+def _strip_html_tags(raw_html):
+    text = re.sub(r"<[^>]+>", " ", str(raw_html or ""))
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def _norm_compare(value):
+    s = str(value or "").strip().lower().replace("đ", "d")
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _title_match_score(query_title, query_year, cand_title, cand_year=None, alt_cand_title=""):
+    q = _norm_compare(query_title)
+    if not q or len(q) < 2:
+        return 0
+    # Avoid auto-matching generic episode/clip filenames like "tap 1", "ep 02", "video 1"
+    if re.fullmatch(r"(?:tap|ep|episode|e|phan|season|s|video|clip|mov|img)\s*\d+", q):
+        return 0
+
+    best = 0
+    q_tokens = set(q.split())
+    for raw_c in (cand_title, alt_cand_title):
+        c = _norm_compare(raw_c)
+        if not c:
+            continue
+        score = 0
+        if c == q:
+            score = 100
+        else:
+            c_tokens = set(c.split())
+            if q_tokens and c_tokens:
+                inter = len(q_tokens & c_tokens)
+                union = len(q_tokens | c_tokens)
+                score = int(round((inter / union) * 78))
+            if (c.startswith(q) or q.startswith(c)) and (min(len(c), len(q)) / max(len(c), len(q)) >= 0.55):
+                score = max(score, 68)
+        best = max(best, score)
+
+    if best < 30:
+        return 0
+
+    if query_year and cand_year:
+        diff = abs(int(query_year) - int(cand_year))
+        if diff == 0:
+            best += 32
+        elif diff == 1:
+            best += 16
+        elif diff >= 3:
+            best -= 42
+    return best
+
+
+def wikipedia_vi_overview(query_title, year=None, kind="movie"):
+    """Fetch an authentic Vietnamese movie/series overview from vi.wikipedia.org (free, zero API key)."""
+    q_clean = str(query_title or "").strip()
+    if len(q_clean) < 2:
+        return ""
+    session = get_session()
+    hint = "phim truyền hình" if kind == "series" else "phim"
+    search_q = f"{q_clean} {year} phim" if year else f"{q_clean} {hint}"
+    headers = {"User-Agent": WIKI_USER_AGENT, "Accept": "application/json"}
+    try:
+        r_search = session.get(
+            "https://vi.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": search_q,
+                "srlimit": 3,
+                "format": "json",
+            },
+            headers=headers,
+            timeout=(4, 8),
+        )
+        if r_search.status_code != 200:
+            r_search.close()
+            return ""
+        hits = ((r_search.json() or {}).get("query") or {}).get("search") or []
+        r_search.close()
+        if not hits:
+            return ""
+
+        film_keywords = (
+            "phim", "điện ảnh", "truyền hình", "hoạt hình", "anime",
+            "đạo diễn", "diễn viên", "phát sóng", "ra mắt", "công chiếu", "series",
+        )
+        for hit in hits:
+            page_id = hit.get("pageid")
+            raw_title = str(hit.get("title") or "")
+            # Strip disambiguation suffix such as "(phim 2024)" or "(phim truyền hình)"
+            base_title = re.sub(r"\s*\([^)]*\)\s*$", "", raw_title).strip()
+            year_in_title = None
+            ym = YEAR_PATTERN.search(raw_title)
+            if ym:
+                year_in_title = int(ym.group(1))
+            if _title_match_score(q_clean, year, base_title, year_in_title) < 48:
+                continue
+
+            r_ext = session.get(
+                "https://vi.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "prop": "extracts",
+                    "exintro": 1,
+                    "explaintext": 1,
+                    "exchars": 560,
+                    "pageids": page_id,
+                    "format": "json",
+                },
+                headers=headers,
+                timeout=(4, 8),
+            )
+            if r_ext.status_code != 200:
+                r_ext.close()
+                continue
+            pages = ((r_ext.json() or {}).get("query") or {}).get("pages") or {}
+            r_ext.close()
+            page_obj = pages.get(str(page_id)) or {}
+            extract = re.sub(r"\s+", " ", str(page_obj.get("extract") or "")).strip()
+            if len(extract) < 40:
+                continue
+            low_ext = extract.casefold()
+            if not any(kw in low_ext for kw in film_keywords):
+                continue
+            return extract[:560]
+    except Exception:
+        pass
+    return ""
+
+
+def free_auto_lookup(kind, query, year=None):
+    """Zero-API-key automatic cover & description lookup combining iTunes, TVMaze, and Wikipedia Tiếng Việt."""
+    q = str(query or "").strip()
+    if len(q) < 2:
+        return None
+    session = get_session()
+    candidates = []
+
+    def _collect_tvmaze():
+        try:
+            resp = session.get("https://api.tvmaze.com/search/shows", params={"q": q}, timeout=(4, 9))
+            if resp.status_code == 200:
+                for row in (resp.json() or [])[:5]:
+                    show = row.get("show") or {}
+                    name = show.get("name") or ""
+                    if not name:
+                        continue
+                    img = show.get("image") or {}
+                    prem = show.get("premiered") or ""
+                    c_year = int(prem[:4]) if prem[:4].isdigit() else None
+                    rate = (show.get("rating") or {}).get("average")
+                    poster_https = str(img.get("original") or img.get("medium") or "").replace("http://", "https://")
+                    sc = _title_match_score(q, year, name, c_year)
+                    if sc >= 45:
+                        candidates.append({
+                            "score": sc + (10 if poster_https else 0) + (6 if kind == "series" else 0),
+                            "original_title": name,
+                            "year": c_year,
+                            "rating": round(float(rate), 1) if rate else None,
+                            "genres": _translate_genres_vi(show.get("genres") or []),
+                            "overview": _strip_html_tags(show.get("summary") or ""),
+                            "poster_url": poster_https,
+                            "backdrop_url": "",
+                        })
+            resp.close()
+        except Exception:
+            pass
+
+    def _collect_itunes(entity_type):
+        for country in ("VN", "US"):
+            try:
+                resp = session.get(
+                    "https://itunes.apple.com/search",
+                    params={
+                        "term": q,
+                        "entity": entity_type,
+                        "country": country,
+                        "limit": 5,
+                    },
+                    timeout=(4, 9),
+                )
+                if resp.status_code == 200:
+                    for item in (resp.json() or {}).get("results") or []:
+                        t_name = item.get("trackName") or item.get("collectionName") or ""
+                        if not t_name:
+                            continue
+                        # Strip season suffix for TV seasons when matching base series name
+                        compare_name = re.sub(r"[,\-:]?\s*(?:Season|Phần|Mùa)\s*\d+.*$", "", t_name, flags=re.I).strip() or t_name
+                        rel = str(item.get("releaseDate") or "")
+                        c_year = int(rel[:4]) if rel[:4].isdigit() else None
+                        art = str(item.get("artworkUrl100") or "")
+                        hi_poster = re.sub(r"/\d+x\d+bb\.", "/600x900bb.", art) if art else ""
+                        genre = item.get("primaryGenreName")
+                        desc = str(item.get("longDescription") or item.get("shortDescription") or "").strip()
+                        sc = _title_match_score(q, year, compare_name, c_year, t_name)
+                        if sc >= 45:
+                            candidates.append({
+                                "score": sc + (10 if hi_poster else 0) + (5 if country == "VN" else 0),
+                                "original_title": compare_name,
+                                "year": c_year,
+                                "rating": None,
+                                "genres": _translate_genres_vi([genre] if genre else []),
+                                "overview": desc,
+                                "poster_url": hi_poster,
+                                "backdrop_url": "",
+                            })
+                resp.close()
+            except Exception:
+                pass
+
+    if kind == "series":
+        _collect_tvmaze()
+        if not any(c.get("poster_url") for c in candidates):
+            _collect_itunes("tvSeason")
+    else:
+        _collect_itunes("movie")
+        if not any(c.get("poster_url") for c in candidates):
+            _collect_tvmaze()
+
+    best = None
+    if candidates:
+        candidates.sort(key=lambda c: c["score"], reverse=True)
+        best = dict(candidates[0])
+        best.pop("score", None)
+
+    # Try Wikipedia Tiếng Việt for a native Vietnamese overview!
+    vi_overview = wikipedia_vi_overview(q, year=year or (best and best.get("year")), kind=kind)
+    if vi_overview:
+        if best is None:
+            best = {
+                "original_title": "",
+                "year": year,
+                "rating": None,
+                "genres": [],
+                "overview": vi_overview,
+                "poster_url": "",
+                "backdrop_url": "",
+            }
+        else:
+            best["overview"] = vi_overview
+
+    return best
+
+
+def _entry_missing_cover_or_desc(key, entry):
+    meta = merged_meta(key)
+    with meta_lock:
+        custom = custom_meta.get(key) or {}
+    has_poster = bool(
+        _custom_cover_url(custom, "poster")
+        or entry.get("poster_img")
+        or meta.get("poster_path")
+        or meta.get("poster_url")
+    )
+    has_overview = bool(str(meta.get("overview") or "").strip())
+    return (not has_poster) or (not has_overview)
+
+
 def meta_needs_refresh(entry, existing, now):
     if existing is None:
+        return True
+    if existing.get("schema_v") != META_SCHEMA_VERSION:
         return True
     if existing.get("info_version", "") != entry.get("info_version", ""):
         return True
     status = existing.get("tmdb_status")
+    auto_status = existing.get("auto_status")
     age = now - int(existing.get("fetched_at", 0))
-    if not tmdb_enabled():
-        return status != "disabled"
-    if status == "disabled":
+    if tmdb_enabled() and status == "disabled":
         return True
-    if status == "found":
+    effective_status = status if (tmdb_enabled() and status == "found") else (auto_status or status)
+    if effective_status == "found":
         return age > META_TTL_FOUND
-    if status == "not_found":
+    if effective_status == "not_found":
         return age > META_TTL_MISSING
     return age > META_TTL_ERROR
 
 
 def enrich_title(entry):
-    data = {"info_version": entry.get("info_version", ""), "fetched_at": int(time.time()), "info": {}, "tmdb": {}}
+    data = {
+        "schema_v": META_SCHEMA_VERSION,
+        "info_version": entry.get("info_version", ""),
+        "fetched_at": int(time.time()),
+        "info": {},
+        "tmdb": {},
+        "auto": {},
+    }
     if entry.get("info_file"):
         try:
             data["info"] = fetch_info_json(entry["info_file"]["id"])
         except Exception:
             data["info"] = {}
-    if not tmdb_enabled():
-        data["tmdb_status"] = "disabled"
-        return data
+
     info = data["info"]
-    try:
-        found = tmdb_lookup(
-            entry.get("kind", "movie"),
-            info.get("title") or entry.get("title") or entry.get("name"),
-            info.get("year") or entry.get("year"),
-            tmdb_id=info.get("tmdb_id"),
-            tmdb_type=info.get("tmdb_type"),
-        )
-        data["tmdb"] = found or {}
-        data["tmdb_status"] = "found" if found else "not_found"
-    except Exception:
-        data["tmdb_status"] = "error"
+    lookup_kind = entry.get("kind", "movie")
+    lookup_title = info.get("title") or entry.get("title") or entry.get("name")
+    lookup_year = info.get("year") or entry.get("year")
+
+    if tmdb_enabled():
+        try:
+            found = tmdb_lookup(
+                lookup_kind,
+                lookup_title,
+                lookup_year,
+                tmdb_id=info.get("tmdb_id"),
+                tmdb_type=info.get("tmdb_type"),
+            )
+            data["tmdb"] = found or {}
+            data["tmdb_status"] = "found" if found else "not_found"
+        except Exception:
+            data["tmdb_status"] = "error"
+    else:
+        data["tmdb_status"] = "disabled"
+
+    need_fallback_poster = not (entry.get("poster_img") or data["tmdb"].get("poster_path"))
+    need_fallback_desc = not (info.get("overview") or data["tmdb"].get("overview"))
+    if need_fallback_poster or need_fallback_desc:
+        try:
+            auto_found = free_auto_lookup(lookup_kind, lookup_title, lookup_year)
+            data["auto"] = auto_found or {}
+            data["auto_status"] = "found" if auto_found else "not_found"
+        except Exception:
+            data["auto_status"] = "error"
+    else:
+        data["auto_status"] = "skipped"
+
     return data
 
 
-def run_enrichment(force=False):
+def run_enrichment(force=False, missing_only=False):
     global enrich_pending
     try:
         library = library_cache
@@ -1201,11 +1548,28 @@ def run_enrichment(force=False):
             return
         ensure_storage()
         now = time.time()
+        candidates = []
         for key, entry in list(library["titles_by_key"].items()):
             with meta_lock:
                 existing = title_meta.get(key)
-            if not force and not meta_needs_refresh(entry, existing, now):
-                continue
+            if force:
+                candidates.append((key, entry))
+            elif missing_only:
+                if _entry_missing_cover_or_desc(key, entry):
+                    candidates.append((key, entry))
+            elif meta_needs_refresh(entry, existing, now):
+                candidates.append((key, entry))
+
+        with enrich_guard:
+            enrich_state["running"] = len(candidates) > 0
+            enrich_state["done"] = 0
+            enrich_state["total"] = len(candidates)
+            enrich_state["updated"] = 0
+            enrich_state["current"] = ""
+
+        for idx, (key, entry) in enumerate(candidates, start=1):
+            with enrich_guard:
+                enrich_state["current"] = entry.get("title") or entry.get("name") or ""
             data = enrich_title(entry)
             with meta_lock:
                 title_meta[key] = data
@@ -1213,18 +1577,65 @@ def run_enrichment(force=False):
                 save_title_meta(key, data)
             except sqlite3.Error:
                 pass
+            got_meta = bool(
+                (data.get("tmdb") or {}).get("poster_path")
+                or (data.get("tmdb") or {}).get("overview")
+                or (data.get("auto") or {}).get("poster_url")
+                or (data.get("auto") or {}).get("overview")
+            )
+            with enrich_guard:
+                enrich_state["done"] = idx
+                if got_meta:
+                    enrich_state["updated"] += 1
     finally:
         with enrich_guard:
             enrich_pending = False
+            enrich_state["running"] = False
+            enrich_state["current"] = ""
+            enrich_state["finished_at"] = int(time.time())
 
 
-def schedule_enrichment(force=False):
+def schedule_enrichment(force=False, missing_only=False):
     global enrich_pending
     with enrich_guard:
         if enrich_pending:
-            return
+            return False
         enrich_pending = True
-    enrich_executor.submit(run_enrichment, force)
+        enrich_state["running"] = True
+    enrich_executor.submit(run_enrichment, force, missing_only)
+    return True
+
+
+def get_meta_status():
+    library = library_cache
+    missing_posters = 0
+    missing_overviews = 0
+    total_titles = 0
+    if library is not None:
+        total_titles = len(library["titles_by_key"])
+        for key, entry in list(library["titles_by_key"].items()):
+            meta = merged_meta(key)
+            with meta_lock:
+                custom = custom_meta.get(key) or {}
+            has_p = bool(
+                _custom_cover_url(custom, "poster")
+                or entry.get("poster_img")
+                or meta.get("poster_path")
+                or meta.get("poster_url")
+            )
+            has_o = bool(str(meta.get("overview") or "").strip())
+            if not has_p:
+                missing_posters += 1
+            if not has_o:
+                missing_overviews += 1
+    with enrich_guard:
+        snap = dict(enrich_state)
+    snap.update({
+        "total_titles": total_titles,
+        "missing_posters": missing_posters,
+        "missing_overviews": missing_overviews,
+    })
+    return snap
 
 
 def merged_meta(key):
@@ -1233,7 +1644,7 @@ def merged_meta(key):
         custom = dict(custom_meta.get(key) or {})
     merged = {}
     if raw:
-        for source in (raw.get("tmdb") or {}, raw.get("info") or {}):
+        for source in (raw.get("auto") or {}, raw.get("tmdb") or {}, raw.get("info") or {}):
             for field, value in source.items():
                 if value not in (None, "", []):
                     merged[field] = value
@@ -1316,8 +1727,8 @@ def public_title(entry, include_episodes=True):
         "tagline": meta.get("tagline", ""),
         "genres": meta.get("genres") or [],
         "rating": meta.get("rating"),
-        "poster": custom_poster or img_url(entry.get("poster_img")) or tmdb_img_url(meta.get("poster_path"), "w500"),
-        "backdrop": custom_backdrop or img_url(entry.get("backdrop_img")) or tmdb_img_url(meta.get("backdrop_path"), "w1280"),
+        "poster": custom_poster or img_url(entry.get("poster_img")) or tmdb_img_url(meta.get("poster_path"), "w500") or meta.get("poster_url"),
+        "backdrop": custom_backdrop or img_url(entry.get("backdrop_img")) or tmdb_img_url(meta.get("backdrop_path"), "w1280") or meta.get("backdrop_url"),
         "modified_time": entry.get("modified_time", ""),
         "has_custom_meta": bool(custom),
         "custom_poster_url": str(custom.get("poster_url") or ""),
@@ -1368,6 +1779,7 @@ def serialize_public_library(library):
         "site_name": SITE_NAME,
         "refreshed_at": library.get("refreshed_at", int(time.time())),
         "tmdb_enabled": tmdb_enabled(),
+        "enrich_status": get_meta_status(),
         "titles": titles,
         "movies": [t for t in titles if t["kind"] == "movie"],
         "series": [t for t in titles if t["kind"] == "series"],
@@ -2260,9 +2672,23 @@ def delete_progress(video_key: str, viewer_id: str = ""):
     return {"ok": True}
 
 
-def _strip_html_tags(raw_html):
-    text = re.sub(r"<[^>]+>", " ", str(raw_html or ""))
-    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+@app.get("/api/meta/status")
+def api_meta_status():
+    ensure_storage()
+    return get_meta_status()
+
+
+@app.post("/api/meta/auto-fetch")
+def api_meta_auto_fetch(payload: AutoFetchPayload, request: Request):
+    require_write_permission(request)
+    ensure_storage()
+    build_library()
+    mode = str(payload.mode or "missing").strip().lower()
+    if mode == "all":
+        started = schedule_enrichment(force=True, missing_only=False)
+    else:
+        started = schedule_enrichment(force=False, missing_only=True)
+    return {"ok": True, "started": started, "status": get_meta_status()}
 
 
 def _decode_data_url_image(data_url):
@@ -2486,7 +2912,7 @@ def search_external_metadata(q: str = "", kind: str = "movie"):
                         "alt_title": "",
                         "year": int(prem[:4]) if prem[:4].isdigit() else None,
                         "rating": round(float(rate), 1) if rate else None,
-                        "genres": [str(g) for g in (show.get("genres") or [])[:5]],
+                        "genres": _translate_genres_vi(show.get("genres") or []),
                         "overview": _strip_html_tags(show.get("summary") or ""),
                         "poster_url": poster_https,
                         "backdrop_url": "",
@@ -2521,7 +2947,7 @@ def search_external_metadata(q: str = "", kind: str = "movie"):
                             "alt_title": "",
                             "year": int(rel[:4]) if rel[:4].isdigit() else None,
                             "rating": None,
-                            "genres": [genre] if genre else [],
+                            "genres": _translate_genres_vi([genre] if genre else []),
                             "overview": str(item.get("longDescription") or item.get("shortDescription") or "").strip(),
                             "poster_url": hi_poster,
                             "backdrop_url": "",
@@ -2529,6 +2955,15 @@ def search_external_metadata(q: str = "", kind: str = "movie"):
                 resp.close()
             except Exception:
                 pass
+
+    # 4. Wikipedia Tiếng Việt enrichment for top match so users get a native Vietnamese synopsis without API keys!
+    if results and not tmdb_enabled():
+        vi_desc = wikipedia_vi_overview(query, year=results[0].get("year"), kind=kind)
+        if vi_desc:
+            top = dict(results[0])
+            top["overview"] = vi_desc
+            top["source"] = top["source"] + " + Wiki VI"
+            results.insert(0, top)
 
     return {"results": results[:10]}
 
