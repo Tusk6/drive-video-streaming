@@ -3,6 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="theme-color" content="#080d14">
     <title>__SITE_NAME__</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -10,7 +11,7 @@
     <link rel="stylesheet" href="/static/styles.css?v=__ASSET_VERSION__">
 </head>
 <body>
-    <header id="topnav" class="topnav">
+    <header id="topnav" class="topnav has-subnav">
         <div class="shell topnav-inner">
             <a class="brand" href="/">
                 <span class="brand-mark" aria-hidden="true"></span>
@@ -138,7 +139,7 @@
                     <button class="icon-btn" type="button" data-rail-next="continue-rail" aria-label="Cuộn phải"><span data-icon="chevronRight"></span></button>
                 </div>
             </div>
-            <div id="continue-rail" class="rail-track is-landscape"></div>
+            <div class="rail-wrap"><div id="continue-rail" class="rail-track is-landscape"></div></div>
         </section>
 
         <section id="recent-section" class="section" hidden>
@@ -152,7 +153,7 @@
                     <button class="icon-btn" type="button" data-rail-next="recent-rail" aria-label="Cuộn phải"><span data-icon="chevronRight"></span></button>
                 </div>
             </div>
-            <div id="recent-rail" class="rail-track is-posters"></div>
+            <div class="rail-wrap"><div id="recent-rail" class="rail-track is-posters"></div></div>
         </section>
 
         <section id="watchlist-section" class="section" hidden>
@@ -166,7 +167,7 @@
                     <button class="icon-btn" type="button" data-rail-next="watchlist-rail" aria-label="Cuộn phải"><span data-icon="chevronRight"></span></button>
                 </div>
             </div>
-            <div id="watchlist-rail" class="rail-track is-posters"></div>
+            <div class="rail-wrap"><div id="watchlist-rail" class="rail-track is-posters"></div></div>
         </section>
 
         <section id="catalog-section" class="section"__CATALOG_HIDDEN__>

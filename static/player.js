@@ -14,6 +14,9 @@
     const VIDEO_KEY = video.key;
     const isSeries = title.kind === "series";
     const episodes = isSeries ? (title.episodes || []) : [];
+    const watchHue = RN.hues(title.title || video.title || VIDEO_KEY);
+    document.body.style.setProperty("--h1", watchHue.h1);
+    document.body.style.setProperty("--h2", watchHue.h2);
 
     const player = document.getElementById("player");
     const stageHud = document.getElementById("stage-hud");
@@ -709,7 +712,7 @@
             }, [
                 thumb,
                 el("div", null, [
-                    el("div", { class: "side-label", text: epLabel + (ep.season ? " · " + ep.season : "") }),
+                    el("div", { class: "side-label", text: epLabel + (ep.season ? " / " + ep.season : "") }),
                     el("div", { class: "side-name", text: epSub || ep.title || ep.name }),
                     metaItems.length ? el("div", { class: "side-meta" }, metaItems) : null,
                 ]),
@@ -721,7 +724,7 @@
         activeSeason = sideSeason.value;
         renderSidebar();
     });
-    sideFilter.addEventListener("input", renderSidebar);
+    sideFilter.addEventListener("input", RN.debounce(renderSidebar, 100));
 
     /* Keyboard Shortcuts --------------------------------------------------- */
     document.addEventListener("keydown", function (e) {
@@ -812,7 +815,9 @@
         });
         setTimeout(function () {
             const cur = sideList.querySelector(".side-item.is-current");
-            if (cur) cur.scrollIntoView({ block: "nearest" });
+            if (cur) {
+                sideList.scrollTop = Math.max(0, cur.offsetTop - Math.round(sideList.clientHeight / 2) + Math.round(cur.offsetHeight / 2));
+            }
         }, 120);
     }
 })();

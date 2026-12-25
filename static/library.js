@@ -21,6 +21,11 @@
     let viewMode = RN.store.get(VIEW_MODE_KEY, "grid");
     let heroCandidates = [];
     let heroIndex = 0;
+    let currentHeroKey = "";
+    let currentHeroBg = "";
+    let currentHeroPoster = "";
+    let heroSwapTimer = null;
+    let heroCleanupTimer = null;
     let enrichPollTimer = null;
 
     const params = new URLSearchParams(window.location.search);
@@ -272,6 +277,9 @@
         const titles = allTitles();
         if (!titles.length) {
             heroSection.hidden = true;
+            currentHeroKey = "";
+            currentHeroBg = "";
+            currentHeroPoster = "";
             return;
         }
         heroCandidates = pickHeroCandidates();
@@ -281,6 +289,10 @@
         const action = RN.playAction(t, progressMap);
         const tp = action.tp;
         const hue = RN.hues(t.title);
+        const heroChanged = t.key !== currentHeroKey;
+        const bgSrc = t.backdrop || t.poster || "";
+        const posterSrc = t.poster || t.backdrop || "";
+        const reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
         heroSection.hidden = false;
         const usingPosterFallback = !t.backdrop && Boolean(t.poster);
@@ -288,16 +300,59 @@
         heroSection.style.setProperty("--h1", hue.h1);
         heroSection.style.setProperty("--h2", hue.h2);
 
-        clear(heroMedia);
-        const bgSrc = t.backdrop || t.poster;
-        if (bgSrc) {
-            const bgImg = el("img", { src: bgSrc, alt: "" });
-            bgImg.addEventListener("error", function () { bgImg.remove(); }, { once: true });
-            heroMedia.appendChild(bgImg);
+        if (bgSrc !== currentHeroBg || heroChanged) {
+            if (heroCleanupTimer) {
+                clearTimeout(heroCleanupTimer);
+                heroCleanupTimer = null;
+            }
+            if (!bgSrc) {
+                clear(heroMedia);
+            } else {
+                const bgImg = el("img", { class: "is-loading", src: bgSrc, alt: "", decoding: "async" });
+                const revealBg = function () {
+                    bgImg.classList.remove("is-loading");
+                    bgImg.classList.add("is-loaded");
+                    const prevImgs = Array.from(heroMedia.querySelectorAll("img")).filter(function (node) { return node !== bgImg; });
+                    if (prevImgs.length) {
+                        if (reduceMotion) {
+                            prevImgs.forEach(function (node) { node.remove(); });
+                        } else {
+                            heroCleanupTimer = setTimeout(function () {
+                                prevImgs.forEach(function (node) { node.remove(); });
+                                heroCleanupTimer = null;
+                            }, 420);
+                        }
+                    }
+                };
+                bgImg.addEventListener("load", revealBg, { once: true });
+                bgImg.addEventListener("error", function () { bgImg.remove(); }, { once: true });
+                heroMedia.appendChild(bgImg);
+                if (bgImg.complete && bgImg.naturalWidth > 0) revealBg();
+            }
         }
 
-        clear(heroPoster);
-        heroPoster.appendChild(RN.art(t.poster || t.backdrop, t.title, { eager: true, alt: t.title }));
+        if (posterSrc !== currentHeroPoster || heroChanged) {
+            clear(heroPoster);
+            heroPoster.appendChild(RN.art(posterSrc, t.title, { eager: true, alt: t.title }));
+        }
+
+        if (heroChanged) {
+            const heroContent = heroSection.querySelector(".hero-content");
+            if (heroContent && !reduceMotion && currentHeroKey) {
+                if (heroSwapTimer) clearTimeout(heroSwapTimer);
+                heroContent.classList.add("is-swapping");
+                heroSwapTimer = setTimeout(function () {
+                    requestAnimationFrame(function () {
+                        heroContent.classList.remove("is-swapping");
+                    });
+                    heroSwapTimer = null;
+                }, 40);
+            }
+        }
+
+        currentHeroKey = t.key;
+        currentHeroBg = bgSrc;
+        currentHeroPoster = posterSrc;
 
         heroReason.hidden = !pick.reason;
         heroReason.textContent = pick.reason;
@@ -352,6 +407,17 @@
         clear(heroSwitcher);
         if (heroCandidates.length > 1) {
             heroSwitcher.hidden = false;
+            const len = heroCandidates.length;
+            heroSwitcher.appendChild(el("button", {
+                class: "hero-nav-btn",
+                type: "button",
+                title: "Đề xuất trước",
+                "aria-label": "Đề xuất trước",
+                onclick: function () {
+                    heroIndex = (heroIndex - 1 + len) % len;
+                    renderHero();
+                },
+            }, RN.icon("chevronLeft")));
             heroCandidates.forEach(function (cand, idx) {
                 const dot = el("button", {
                     class: "hero-dot" + (idx === heroIndex ? " is-active" : ""),
@@ -365,6 +431,16 @@
                 });
                 heroSwitcher.appendChild(dot);
             });
+            heroSwitcher.appendChild(el("button", {
+                class: "hero-nav-btn",
+                type: "button",
+                title: "Đề xuất tiếp theo",
+                "aria-label": "Đề xuất tiếp theo",
+                onclick: function () {
+                    heroIndex = (heroIndex + 1) % len;
+                    renderHero();
+                },
+            }, RN.icon("chevronRight")));
         } else {
             heroSwitcher.hidden = true;
         }
@@ -470,19 +546,21 @@
 
         const shortDesc = title.overview || ((title.genres && title.genres.length) ? title.genres.join(", ") : "");
 
-        return el("article", { class: "poster-card" }, [
-            el("a", { class: "poster-link", href: "/title/" + title.key }, [
-                frame,
-                el("div", { class: "poster-info" }, [
-                    el("div", { class: "poster-title", text: title.title }),
-                    metaParts.length ? el("div", { class: "poster-meta meta-line" }, metaParts) : null,
-                    shortDesc ? el("p", { class: "poster-desc", text: shortDesc }) : null,
-                ]),
-            ]),
+        const media = el("div", { class: "poster-media" }, [
+            el("a", { class: "poster-link", href: "/title/" + title.key }, frame),
             directPlayOrb,
-            editBtn,
-            saveBtn,
+            el("div", { class: "poster-quick-actions" }, [editBtn, saveBtn]),
         ]);
+
+        const infoLink = el("a", { class: "poster-info-link", href: "/title/" + title.key },
+            el("div", { class: "poster-info" }, [
+                el("div", { class: "poster-title", text: title.title }),
+                metaParts.length ? el("div", { class: "poster-meta meta-line" }, metaParts) : null,
+                shortDesc ? el("p", { class: "poster-desc", text: shortDesc }) : null,
+            ])
+        );
+
+        return el("article", { class: "poster-card" }, [media, infoLink]);
     }
 
     function buildStoryCard(title) {
@@ -624,7 +702,7 @@
             ]);
             continueRail.appendChild(card);
         });
-        updateRailArrows("continue-rail");
+        RN.updateRailState("continue-rail");
     }
 
     function renderRecentRail() {
@@ -646,7 +724,7 @@
         titles.slice(0, 14).forEach(function (t) {
             recentRail.appendChild(buildPosterCard(t));
         });
-        updateRailArrows("recent-rail");
+        RN.updateRailState("recent-rail");
     }
 
     function renderWatchlistRail() {
@@ -667,7 +745,32 @@
         items.forEach(function (t) {
             watchlistRail.appendChild(buildPosterCard(t));
         });
-        updateRailArrows("watchlist-rail");
+        RN.updateRailState("watchlist-rail");
+    }
+
+    function syncHomeRailVisibility() {
+        const filtering = Boolean(inlineQuery.trim() || activeFilter !== "all" || activeGenre);
+        if (filtering) {
+            recentSection.hidden = true;
+            watchlistSection.hidden = true;
+            return;
+        }
+        if (!recentRail.children.length) renderRecentRail();
+        else {
+            recentSection.hidden = allTitles().length < 4;
+            if (!recentSection.hidden) RN.updateRailState("recent-rail");
+        }
+        if (!watchlistRail.children.length) renderWatchlistRail();
+        else {
+            const savedCount = allTitles().filter(function (t) { return Boolean(RN.savedMap()[t.key]); }).length;
+            watchlistSection.hidden = savedCount === 0;
+            if (!watchlistSection.hidden) RN.updateRailState("watchlist-rail");
+        }
+    }
+
+    function renderFilterUpdate() {
+        try { syncHomeRailVisibility(); } catch (_err) {}
+        try { renderCatalog(); } catch (_err) {}
     }
 
     /* Catalog, Inline Search, Filters & Genres ----------------------------- */
@@ -695,7 +798,7 @@
             text: "Tất cả thể loại",
             onclick: function () {
                 activeGenre = "";
-                renderAll();
+                renderFilterUpdate();
             },
         }));
 
@@ -706,7 +809,7 @@
                 text: g + " (" + counts[g] + ")",
                 onclick: function () {
                     activeGenre = activeGenre === g ? "" : g;
-                    renderAll();
+                    renderFilterUpdate();
                 },
             }));
         });
@@ -852,31 +955,6 @@
         }
     }
 
-    function updateRailArrows(railId) {
-        const rail = document.getElementById(railId);
-        if (!rail) return;
-        const prev = document.querySelector('[data-rail-prev="' + railId + '"]');
-        const next = document.querySelector('[data-rail-next="' + railId + '"]');
-        if (prev) prev.disabled = rail.scrollLeft <= 8;
-        if (next) next.disabled = rail.scrollLeft + rail.clientWidth >= rail.scrollWidth - 8;
-    }
-
-    function wireRailArrows() {
-        document.querySelectorAll("[data-rail-prev], [data-rail-next]").forEach(function (btn) {
-            const isPrev = Boolean(btn.dataset.railPrev);
-            const railId = btn.dataset.railPrev || btn.dataset.railNext;
-            const rail = document.getElementById(railId);
-            if (!rail) return;
-            btn.addEventListener("click", function () {
-                const delta = Math.max(280, Math.round(rail.clientWidth * 0.78));
-                rail.scrollBy({ left: isPrev ? -delta : delta, behavior: "smooth" });
-            });
-        });
-        document.querySelectorAll(".rail-track").forEach(function (rail) {
-            rail.addEventListener("scroll", function () { updateRailArrows(rail.id); }, { passive: true });
-        });
-    }
-
     function renderAll() {
         const hasError = library.ok === false && library.error;
         errorWrap.hidden = !hasError;
@@ -897,17 +975,18 @@
     }
 
     /* Events --------------------------------------------------------------- */
+    const debouncedFilter = RN.debounce(renderFilterUpdate, 120);
     inlineSearch.addEventListener("input", function () {
         inlineQuery = inlineSearch.value;
         inlineSearchClear.hidden = !inlineQuery.length;
-        renderAll();
+        debouncedFilter();
     });
 
     inlineSearchClear.addEventListener("click", function () {
         inlineSearch.value = "";
         inlineQuery = "";
         inlineSearchClear.hidden = true;
-        renderAll();
+        renderFilterUpdate();
         inlineSearch.focus();
     });
 
@@ -917,7 +996,7 @@
             const target = link.dataset.nav || "all";
             activeFilter = target;
             activeGenre = "";
-            renderAll();
+            renderFilterUpdate();
             const nextUrl = target === "all" ? "/" : target === "saved" ? "/?saved=1" : "/?kind=" + target;
             window.history.replaceState(null, "", nextUrl);
             if (target !== "all" && catalogSection && !catalogSection.hidden) {
@@ -938,7 +1017,7 @@
     filterButtons.forEach(function (btn) {
         btn.addEventListener("click", function () {
             activeFilter = btn.dataset.filter || "all";
-            renderAll();
+            renderFilterUpdate();
         });
     });
 
@@ -960,7 +1039,7 @@
         inlineQuery = "";
         inlineSearch.value = "";
         inlineSearchClear.hidden = true;
-        renderAll();
+        renderFilterUpdate();
     });
 
     autoMetaBtn.addEventListener("click", triggerAutoFetch);
@@ -1015,7 +1094,7 @@
             ["Chọn ngẫu nhiên một phim", ["R"]],
         ],
     });
-    wireRailArrows();
+    RN.wireRails(document);
     progressMap = RN.localProgressMap(allVideoKeys());
     renderAll();
 

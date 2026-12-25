@@ -55,9 +55,15 @@
         clear(heroMedia);
         const bgSrc = title.backdrop || title.poster;
         if (bgSrc) {
-            const bgImg = el("img", { src: bgSrc, alt: "" });
+            const bgImg = el("img", { class: "is-loading", src: bgSrc, alt: "", decoding: "async" });
+            const revealBg = function () {
+                bgImg.classList.remove("is-loading");
+                bgImg.classList.add("is-loaded");
+            };
+            bgImg.addEventListener("load", revealBg, { once: true });
             bgImg.addEventListener("error", function () { bgImg.remove(); }, { once: true });
             heroMedia.appendChild(bgImg);
+            if (bgImg.complete && bgImg.naturalWidth > 0) revealBg();
         }
 
         clear(titlePoster);
@@ -280,6 +286,7 @@
             ]));
             relatedRail.appendChild(card);
         });
+        RN.updateRailState(relatedRail);
     }
 
     function renderDynamic() {
@@ -338,17 +345,9 @@
         RN.toast("Đã đánh dấu hoàn thành");
     });
 
-    epFilter.addEventListener("input", renderEpisodes);
+    epFilter.addEventListener("input", RN.debounce(renderEpisodes, 100));
 
-    document.querySelectorAll("[data-rail-prev], [data-rail-next]").forEach(function (btn) {
-        const isPrev = Boolean(btn.dataset.railPrev);
-        const rail = document.getElementById(btn.dataset.railPrev || btn.dataset.railNext);
-        if (!rail) return;
-        btn.addEventListener("click", function () {
-            const delta = Math.max(280, Math.round(rail.clientWidth * 0.78));
-            rail.scrollBy({ left: isPrev ? -delta : delta, behavior: "smooth" });
-        });
-    });
+    RN.wireRails(document);
 
     RN.initChrome();
     renderHero();

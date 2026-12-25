@@ -280,19 +280,38 @@
         ]);
     }
 
+    function debounce(fn, wait) {
+        let timer = null;
+        return function () {
+            const ctx = this;
+            const args = arguments;
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(function () {
+                timer = null;
+                fn.apply(ctx, args);
+            }, wait);
+        };
+    }
+
     function art(src, title, opts) {
         const options = opts || {};
         if (!src) return placeholder(title, options);
         const img = el("img", {
-            class: "art-img",
+            class: "art-img is-loading",
             src: src,
             alt: options.alt || "",
             loading: options.eager ? "eager" : "lazy",
             decoding: "async",
         });
+        function markLoaded() {
+            img.classList.remove("is-loading");
+            img.classList.add("is-loaded");
+        }
+        img.addEventListener("load", markLoaded, { once: true });
         img.addEventListener("error", function () {
             if (img.parentNode) img.replaceWith(placeholder(title, options));
         }, { once: true });
+        if (img.complete && img.naturalWidth > 0) markLoaded();
         return img;
     }
 
@@ -494,20 +513,27 @@
 
     /* Toast ---------------------------------------------------------------- */
     let toastTimer = null;
+    let toastHideTimer = null;
     function toast(message) {
         let node = document.getElementById("rn-toast");
         if (!node) {
             node = el("div", { id: "rn-toast", class: "toast", role: "status", "aria-live": "polite" });
             document.body.appendChild(node);
         }
+        if (toastTimer) clearTimeout(toastTimer);
+        if (toastHideTimer) clearTimeout(toastHideTimer);
         node.textContent = message;
         node.hidden = false;
-        node.style.animation = "none";
+        node.classList.remove("is-visible");
         void node.offsetWidth;
-        node.style.animation = "";
-        if (toastTimer) clearTimeout(toastTimer);
+        requestAnimationFrame(function () {
+            node.classList.add("is-visible");
+        });
         toastTimer = setTimeout(function () {
-            node.hidden = true;
+            node.classList.remove("is-visible");
+            toastHideTimer = setTimeout(function () {
+                node.hidden = true;
+            }, 240);
         }, 2600);
     }
 
@@ -536,6 +562,7 @@
         document.body.appendChild(node);
         const entry = { node: node, onClose: onClose, lastFocus: document.activeElement };
         overlayStack.push(entry);
+        document.documentElement.classList.add("has-overlay");
         node.addEventListener("mousedown", function (e) {
             if (e.target === node) closeOverlay(node);
         });
@@ -547,6 +574,9 @@
         if (idx === -1) return;
         const entry = overlayStack.splice(idx, 1)[0];
         entry.node.remove();
+        if (overlayStack.length === 0) {
+            document.documentElement.classList.remove("has-overlay");
+        }
         if (entry.onClose) entry.onClose();
         if (entry.lastFocus && entry.lastFocus.focus) entry.lastFocus.focus();
     }
@@ -658,10 +688,10 @@
                     el("i", { style: "width:" + pct + "%" }),
                 ]));
             }
-            storageBox.appendChild(el("div", { class: "storage-breakdown" }, [
-                (st.cache_separated ? "Đệm video (ổ tạm): " : "Đệm video: ") + st.video_cache_mb + " / " + st.video_limit_mb + " MB (" + st.cached_chunks + " mảnh) · ",
-                "Ảnh tạm: " + st.image_cache_mb + " MB · ",
-                "Bìa tùy chỉnh & CSDL (Volume): " + (Number(st.custom_covers_mb || 0) + Number(st.db_mb || 0)).toFixed(2) + " MB",
+            storageBox.appendChild(el("div", { class: "storage-breakdown meta-line" }, [
+                el("span", { text: (st.cache_separated ? "Đệm video (ổ tạm): " : "Đệm video: ") + st.video_cache_mb + " / " + st.video_limit_mb + " MB (" + st.cached_chunks + " mảnh)" }),
+                el("span", { text: "Ảnh tạm: " + st.image_cache_mb + " MB" }),
+                el("span", { text: "Bìa tùy chỉnh & CSDL (Volume): " + (Number(st.custom_covers_mb || 0) + Number(st.db_mb || 0)).toFixed(2) + " MB" }),
             ]));
             adminWrap.hidden = !st.admin_required;
         }
@@ -996,7 +1026,7 @@
                         el("div", { class: "palette-thumb" }, art(item.poster_url, item.title)),
                         el("div", { class: "palette-text" }, [
                             el("div", { class: "palette-name", text: item.title + (item.year ? " (" + item.year + ")" : "") }),
-                            el("div", { class: "palette-sub", text: [item.source, (item.genres || []).join(", "), item.overview].filter(Boolean).join(" · ") }),
+                            el("div", { class: "palette-sub", text: [item.source, (item.genres || []).join(", "), item.overview].filter(Boolean).join(" — ") }),
                         ]),
                     ]);
                     searchResultsBox.appendChild(row);
@@ -1335,6 +1365,105 @@
         });
     }
 
+    /* Rails: edge fade masks, arrows & desktop drag-to-scroll ------------ */
+    let railResizeBound = false;
+
+    function updateRailState(railOrId) {
+        const rail = typeof railOrId === "string" ? document.getElementById(railOrId) : railOrId;
+        if (!rail) return;
+        const canLeft = rail.scrollLeft > 6;
+        const canRight = rail.scrollLeft + rail.clientWidth < rail.scrollWidth - 6;
+        if (rail.id) {
+            const prev = document.querySelector('[data-rail-prev="' + rail.id + '"]');
+            const next = document.querySelector('[data-rail-next="' + rail.id + '"]');
+            if (prev) prev.disabled = !canLeft;
+            if (next) next.disabled = !canRight;
+        }
+        const wrap = rail.closest(".rail-wrap");
+        if (wrap) {
+            wrap.classList.toggle("has-left", canLeft);
+            wrap.classList.toggle("has-right", canRight);
+        }
+    }
+
+    function wireRails(root) {
+        const scope = root || document;
+        scope.querySelectorAll("[data-rail-prev], [data-rail-next]").forEach(function (btn) {
+            if (btn.dataset.railBtnWired) return;
+            btn.dataset.railBtnWired = "1";
+            const isPrev = Boolean(btn.dataset.railPrev);
+            const railId = btn.dataset.railPrev || btn.dataset.railNext;
+            const rail = document.getElementById(railId);
+            if (!rail) return;
+            btn.addEventListener("click", function () {
+                const delta = Math.max(280, Math.round(rail.clientWidth * 0.8));
+                rail.scrollBy({ left: isPrev ? -delta : delta, behavior: "smooth" });
+            });
+        });
+
+        scope.querySelectorAll(".rail-track").forEach(function (rail) {
+            if (rail.dataset.railWired) return;
+            rail.dataset.railWired = "1";
+            rail.addEventListener("scroll", function () { updateRailState(rail); }, { passive: true });
+
+            let pointerDown = false;
+            let dragged = false;
+            let startX = 0;
+            let startScroll = 0;
+
+            rail.addEventListener("pointerdown", function (e) {
+                if (e.pointerType !== "mouse" || e.button !== 0) return;
+                if (e.target && e.target.closest("button, input, select, textarea")) return;
+                if (rail.scrollWidth <= rail.clientWidth + 4) return;
+                pointerDown = true;
+                dragged = false;
+                startX = e.clientX;
+                startScroll = rail.scrollLeft;
+            });
+
+            window.addEventListener("pointermove", function (e) {
+                if (!pointerDown) return;
+                const dx = e.clientX - startX;
+                if (!dragged && Math.abs(dx) > 6) {
+                    dragged = true;
+                    rail.classList.add("is-dragging");
+                }
+                if (dragged) {
+                    rail.scrollLeft = startScroll - dx;
+                }
+            });
+
+            function endDrag() {
+                if (!pointerDown) return;
+                pointerDown = false;
+                if (dragged) {
+                    rail.classList.remove("is-dragging");
+                    setTimeout(function () { dragged = false; }, 0);
+                }
+            }
+
+            window.addEventListener("pointerup", endDrag);
+            window.addEventListener("pointercancel", endDrag);
+
+            rail.addEventListener("click", function (e) {
+                if (dragged) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    dragged = false;
+                }
+            }, true);
+
+            updateRailState(rail);
+        });
+
+        if (!railResizeBound) {
+            railResizeBound = true;
+            window.addEventListener("resize", function () {
+                document.querySelectorAll(".rail-track").forEach(updateRailState);
+            }, { passive: true });
+        }
+    }
+
     function hasOpenOverlay() {
         return overlayStack.length > 0;
     }
@@ -1345,6 +1474,7 @@
         viewerId: viewerId,
         collator: collator,
         normalize: normalize,
+        debounce: debounce,
         formatBytes: formatBytes,
         formatClock: formatClock,
         formatDuration: formatDuration,
@@ -1381,6 +1511,8 @@
         openSettings: openSettings,
         openShortcuts: openShortcuts,
         openMetaEditor: openMetaEditor,
+        updateRailState: updateRailState,
+        wireRails: wireRails,
         hasOpenOverlay: hasOpenOverlay,
         initChrome: initChrome,
     };
