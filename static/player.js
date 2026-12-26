@@ -53,6 +53,7 @@
     const sleepPillText = document.getElementById("sleep-pill-text");
     const localSubInput = document.getElementById("local-sub-input");
     const localSubBtn = document.getElementById("local-sub-btn");
+    const subManageLabel = document.getElementById("sub-manage-label");
     const subTuneBtn = document.getElementById("sub-tune-btn");
     const subPanel = document.getElementById("sub-panel");
     const subEarlierBtn = document.getElementById("sub-earlier-btn");
@@ -83,6 +84,9 @@
     let lastSavedMs = 0;
     let localSubBlobUrl = null;
     let subtitleOffset = 0;
+    let currentSubtitles = Array.isArray(video.subtitles) ? video.subtitles.slice() : [];
+    let activeSubKey = currentSubtitles.length > 0 ? currentSubtitles[0].key : "";
+    let oauthConfigured = false;
     let progressMap = {};
     let autoSkippedIntro = false;
     let activeSeason = video.season || "";
@@ -172,18 +176,68 @@
         player.poster = video.thumb_large || title.backdrop;
     }
 
-    if (Array.isArray(video.subtitles) && video.subtitles.length > 0) {
-        video.subtitles.forEach(function (sub, idx) {
+    function updateSubManageButton() {
+        const count = currentSubtitles.length;
+        const hasLocal = Boolean(document.getElementById("local-user-track"));
+        if (subManageLabel) {
+            subManageLabel.textContent = count > 0 ? "Phụ đề (" + count + ")" : "Phụ đề";
+        }
+        localSubBtn.classList.toggle("is-on", count > 0 || hasLocal);
+    }
+
+    function activateTrackByKey(targetKey) {
+        activeSubKey = targetKey || "";
+        Array.from(player.textTracks).forEach(function (t, idx) {
+            const trackEl = player.querySelectorAll("track")[idx];
+            const elKey = trackEl ? (trackEl.dataset.subKey || "") : "";
+            if (targetKey) {
+                t.mode = elKey === targetKey ? "showing" : "disabled";
+            } else {
+                t.mode = "disabled";
+            }
+        });
+    }
+
+    function syncPlayerSubtitles(list, activateKey) {
+        currentSubtitles = Array.isArray(list) ? list.slice() : [];
+        const oldManaged = player.querySelectorAll("track[data-managed='1']");
+        oldManaged.forEach(function (node) { node.remove(); });
+
+        const targetKey = activateKey !== undefined
+            ? activateKey
+            : (currentSubtitles.some(function (s) { return s.key === activeSubKey; })
+                ? activeSubKey
+                : (currentSubtitles[0] ? currentSubtitles[0].key : ""));
+        activeSubKey = targetKey;
+
+        currentSubtitles.forEach(function (sub, idx) {
             const track = el("track", {
                 kind: "subtitles",
                 label: sub.label || ("Phụ đề " + (idx + 1)),
                 srclang: sub.lang || "vi",
                 src: "/api/subtitle/" + encodeURIComponent(sub.key) + ".vtt",
-                default: idx === 0,
+                default: Boolean(targetKey && sub.key === targetKey),
+                dataset: { managed: "1", subKey: sub.key },
             });
+            track.addEventListener("load", function () {
+                if (activeSubKey === sub.key) {
+                    activateTrackByKey(sub.key);
+                }
+            }, { once: true });
             player.appendChild(track);
         });
+
+        setTimeout(function () {
+            if (targetKey && !document.getElementById("local-user-track")) {
+                activateTrackByKey(targetKey);
+            }
+            subtitleOffset = 0;
+            subOffsetLabel.textContent = "0.0s";
+        }, 80);
+        updateSubManageButton();
     }
+
+    syncPlayerSubtitles(currentSubtitles, activeSubKey);
 
     /* Subtitle Size & Sync Offset ------------------------------------------ */
     const subStyleEl = document.createElement("style");
@@ -231,12 +285,8 @@
         if (subtitleOffset !== 0) shiftSubtitles(-subtitleOffset);
     });
 
-    localSubBtn.addEventListener("click", function () {
-        localSubInput.click();
-    });
-    localSubInput.addEventListener("change", async function () {
-        const file = localSubInput.files && localSubInput.files[0];
-        if (!file) return;
+    async function loadLocalSubtitleFile(file) {
+        if (!file) return false;
         try {
             const buffer = await file.arrayBuffer();
             const bytes = new Uint8Array(buffer);
@@ -257,27 +307,324 @@
             const track = el("track", {
                 id: "local-user-track",
                 kind: "subtitles",
-                label: "Phụ đề rời: " + file.name,
+                label: "Phụ đề tạm: " + file.name,
                 srclang: "vi",
                 src: localSubBlobUrl,
                 default: true,
+                dataset: { subKey: "__local__" },
             });
             player.appendChild(track);
             setTimeout(function () {
-                Array.from(player.textTracks).forEach(function (t) {
-                    if (t.label === track.label) t.mode = "showing";
-                });
+                activateTrackByKey("__local__");
                 subtitleOffset = 0;
                 subOffsetLabel.textContent = "0.0s";
             }, 80);
 
-            localSubBtn.classList.add("is-on");
-            RN.toast("Đã nạp phụ đề: " + file.name);
+            updateSubManageButton();
+            RN.toast("Đã nạp phụ đề tạm: " + file.name);
+            return true;
         } catch (_err) {
             RN.toast("Không đọc được tệp phụ đề");
-        } finally {
-            localSubInput.value = "";
+            return false;
         }
+    }
+
+    function readFileAsBase64(file) {
+        return new Promise(function (resolve, reject) {
+            const reader = new FileReader();
+            reader.onload = function () {
+                const raw = String(reader.result || "");
+                const idx = raw.indexOf(",");
+                resolve(idx >= 0 ? raw.slice(idx + 1) : raw);
+            };
+            reader.onerror = function () {
+                reject(new Error("Không đọc được tệp phụ đề"));
+            };
+            reader.readAsDataURL(file);
+        });
+    }
+
+    function openSubtitleManager() {
+        const listBox = el("div", { class: "sub-list" });
+        const oauthNote = el("div", { class: "sub-status-note", text: "Đang kiểm tra trạng thái Google Drive..." });
+
+        const fileInput = el("input", {
+            class: "sub-file-input",
+            type: "file",
+            accept: ".srt,.vtt",
+        });
+        const fileMeta = el("div", { class: "sub-file-meta", text: "Chưa chọn tệp (tối đa 5 MB, hỗ trợ .srt / .vtt)" });
+        fileInput.addEventListener("change", function () {
+            const f = fileInput.files && fileInput.files[0];
+            if (!f) {
+                fileMeta.textContent = "Chưa chọn tệp (tối đa 5 MB, hỗ trợ .srt / .vtt)";
+                return;
+            }
+            fileMeta.textContent = f.name + " (" + RN.formatBytes(f.size) + ")";
+        });
+
+        const langSelect = el("select", { class: "field", "aria-label": "Ngôn ngữ phụ đề" }, [
+            el("option", { value: "vi", text: "Tiếng Việt (vi)" }),
+            el("option", { value: "en", text: "English (en)" }),
+            el("option", { value: "ja", text: "日本語 (ja)" }),
+            el("option", { value: "ko", text: "한국어 (ko)" }),
+            el("option", { value: "zh", text: "中文 (zh)" }),
+            el("option", { value: "fr", text: "Français (fr)" }),
+            el("option", { value: "es", text: "Español (es)" }),
+            el("option", { value: "und", text: "Khác" }),
+        ]);
+
+        const labelInput = el("input", {
+            class: "field",
+            type: "text",
+            maxlength: "80",
+            placeholder: "Nhãn hiển thị (tùy chọn, vd: Vietsub bản đẹp)",
+            "aria-label": "Nhãn hiển thị phụ đề",
+        });
+
+        const modeShare = el("input", { type: "radio", name: "rn_sub_mode", value: "share_all", checked: true });
+        const modeLocal = el("input", { type: "radio", name: "rn_sub_mode", value: "local_only" });
+        const defaultCheck = el("input", { type: "checkbox", checked: true });
+        const defaultRow = el("label", { class: "sub-check-row" }, [
+            defaultCheck,
+            el("span", { text: "Đặt làm phụ đề mặc định cho tất cả người xem" }),
+        ]);
+
+        function syncModeUi() {
+            const isLocal = modeLocal.checked;
+            defaultRow.hidden = isLocal;
+            langSelect.disabled = isLocal;
+            labelInput.disabled = isLocal;
+            submitBtn.textContent = isLocal ? "Nạp tạm trên máy này" : "Tải lên cho tất cả người xem";
+        }
+        modeShare.addEventListener("change", syncModeUi);
+        modeLocal.addEventListener("change", syncModeUi);
+
+        const uploadMsg = el("div", { class: "sub-upload-msg", hidden: true });
+        const submitBtn = el("button", { class: "btn btn-primary btn-sm", type: "button", text: "Tải lên cho tất cả người xem" });
+
+        function renderOauthNote() {
+            clear(oauthNote);
+            if (oauthConfigured) {
+                oauthNote.classList.add("is-connected");
+                oauthNote.textContent = "Đã kết nối OAuth 2.0: phụ đề mới sẽ lưu thẳng vào thư mục Google Drive của video.";
+            } else {
+                oauthNote.classList.remove("is-connected");
+                oauthNote.textContent = "Chưa gắn OAuth 2.0: hệ thống sẽ thử Google Drive trước, nếu bị chặn quota My Drive sẽ tự động lưu dự phòng trên máy chủ cho mọi người xem.";
+            }
+        }
+
+        function renderSubList() {
+            clear(listBox);
+            if (!currentSubtitles.length) {
+                listBox.appendChild(el("div", {
+                    class: "sub-empty",
+                    text: "Chưa có phụ đề nào cho video này. Tải tệp .srt hoặc .vtt bên dưới để mọi người xem đều có thể bật ngay.",
+                }));
+                return;
+            }
+            currentSubtitles.forEach(function (sub, idx) {
+                const isDrive = sub.source === "drive";
+                const isActive = !document.getElementById("local-user-track") && activeSubKey === sub.key;
+                const badges = [
+                    el("span", {
+                        class: "sub-badge " + (isDrive ? "sub-badge-drive" : "sub-badge-server"),
+                        text: isDrive ? "Google Drive" : "Máy chủ",
+                    }),
+                    el("span", {
+                        class: "sub-badge sub-badge-lang",
+                        text: String(sub.lang || "und").toUpperCase(),
+                    }),
+                ];
+                if (sub.is_default || idx === 0) {
+                    badges.push(el("span", { class: "sub-badge sub-badge-default", text: "Mặc định" }));
+                }
+
+                const useBtn = el("button", {
+                    class: "btn btn-sm " + (isActive ? "btn-primary" : "btn-ghost"),
+                    type: "button",
+                    text: isActive ? "Đang bật" : "Chọn",
+                });
+                useBtn.addEventListener("click", function () {
+                    const localOld = document.getElementById("local-user-track");
+                    if (localOld) localOld.remove();
+                    activateTrackByKey(sub.key);
+                    updateSubManageButton();
+                    renderSubList();
+                    RN.toast("Đã bật phụ đề: " + (sub.label || sub.name));
+                });
+
+                const delBtn = el("button", {
+                    class: "icon-btn sub-del-btn",
+                    type: "button",
+                    title: "Xóa phụ đề",
+                    "aria-label": "Xóa phụ đề",
+                }, RN.icon("trash"));
+                delBtn.addEventListener("click", async function () {
+                    if (!window.confirm("Xóa phụ đề \"" + (sub.label || sub.name) + "\"?")) return;
+                    delBtn.disabled = true;
+                    try {
+                        const res = await fetch(
+                            "/api/video/" + encodeURIComponent(VIDEO_KEY) + "/subtitles/" + encodeURIComponent(sub.key),
+                            { method: "DELETE", headers: RN.adminHeaders() }
+                        );
+                        const data = await res.json();
+                        if (!res.ok) throw new Error((data && data.detail) || "Không xóa được phụ đề");
+                        syncPlayerSubtitles(data.subtitles || []);
+                        renderSubList();
+                        RN.toast(data.removed_from === "drive" ? "Đã chuyển phụ đề vào Thùng rác Drive" : "Đã xóa phụ đề khỏi máy chủ");
+                    } catch (err) {
+                        RN.toast(err.message || "Lỗi khi xóa phụ đề");
+                        delBtn.disabled = false;
+                    }
+                });
+
+                listBox.appendChild(el("div", { class: "sub-item" }, [
+                    el("div", { class: "sub-item-info" }, [
+                        el("div", { class: "sub-item-title", text: sub.label || sub.name || ("Phụ đề " + (idx + 1)) }),
+                        el("div", { class: "sub-item-badges" }, badges),
+                    ]),
+                    el("div", { class: "sub-item-actions" }, [useBtn, delBtn]),
+                ]));
+            });
+        }
+
+        const dialogOverlay = RN.dialog("Quản lý phụ đề", [
+            el("section", { class: "dialog-section" }, [
+                el("h3", { text: "Phụ đề hiện có (tự động nạp cho tất cả người xem)" }),
+                listBox,
+            ]),
+            el("section", { class: "dialog-section" }, [
+                el("h3", { text: "Tải lên phụ đề mới (.srt / .vtt)" }),
+                oauthNote,
+                el("div", { class: "sub-upload-form" }, [
+                    el("div", { class: "sub-file-row" }, [fileInput, fileMeta]),
+                    el("div", { class: "sub-mode-group" }, [
+                        el("label", { class: "sub-mode-option" }, [
+                            modeShare,
+                            el("span", { text: "Lưu cho tất cả người xem (Drive / dự phòng máy chủ)" }),
+                        ]),
+                        el("label", { class: "sub-mode-option" }, [
+                            modeLocal,
+                            el("span", { text: "Chỉ xem tạm trên máy này" }),
+                        ]),
+                    ]),
+                    el("div", { class: "field-row" }, [langSelect, labelInput]),
+                    defaultRow,
+                    uploadMsg,
+                    el("div", { class: "field-row" }, [submitBtn]),
+                ]),
+            ]),
+        ], "dialog-wide");
+
+        renderSubList();
+        renderOauthNote();
+        syncModeUi();
+
+        fetch("/api/video/" + encodeURIComponent(VIDEO_KEY) + "/subtitles")
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (data) {
+                if (!data) return;
+                oauthConfigured = Boolean(data.oauth_configured);
+                renderOauthNote();
+                if (Array.isArray(data.subtitles)) {
+                    syncPlayerSubtitles(data.subtitles);
+                    renderSubList();
+                }
+            })
+            .catch(function () {});
+
+        submitBtn.addEventListener("click", async function () {
+            const file = fileInput.files && fileInput.files[0];
+            if (!file) {
+                RN.toast("Vui lòng chọn tệp phụ đề .srt hoặc .vtt");
+                return;
+            }
+            if (!/\.(srt|vtt)$/i.test(file.name)) {
+                RN.toast("Chỉ hỗ trợ tệp định dạng .srt hoặc .vtt");
+                return;
+            }
+            if (file.size > 5 * 1024 * 1024) {
+                RN.toast("Tệp phụ đề vượt quá giới hạn 5 MB");
+                return;
+            }
+
+            if (modeLocal.checked) {
+                const ok = await loadLocalSubtitleFile(file);
+                if (ok) {
+                    const closeBtn = dialogOverlay.querySelector(".dialog-head .icon-btn");
+                    if (closeBtn) closeBtn.click();
+                    else {
+                        dialogOverlay.remove();
+                        document.documentElement.classList.remove("has-overlay");
+                    }
+                }
+                return;
+            }
+
+            uploadMsg.hidden = true;
+            submitBtn.disabled = true;
+            const prevText = submitBtn.textContent;
+            submitBtn.textContent = "Đang tải lên...";
+
+            try {
+                const b64 = await readFileAsBase64(file);
+                const res = await fetch("/api/video/" + encodeURIComponent(VIDEO_KEY) + "/subtitles", {
+                    method: "POST",
+                    headers: RN.adminHeaders({ "Content-Type": "application/json" }),
+                    body: JSON.stringify({
+                        filename: file.name,
+                        content_base64: b64,
+                        lang: langSelect.value,
+                        label: labelInput.value.trim(),
+                        set_default: Boolean(defaultCheck.checked),
+                        target: "auto",
+                    }),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error((data && data.detail) || "Tải lên phụ đề thất bại");
+
+                const localOld = document.getElementById("local-user-track");
+                if (localOld) localOld.remove();
+
+                const newKey = data.subtitle && data.subtitle.key ? data.subtitle.key : undefined;
+                syncPlayerSubtitles(data.subtitles || [], newKey);
+                renderSubList();
+
+                fileInput.value = "";
+                fileMeta.textContent = "Chưa chọn tệp (tối đa 5 MB, hỗ trợ .srt / .vtt)";
+                labelInput.value = "";
+
+                uploadMsg.hidden = false;
+                if (data.stored_in === "drive") {
+                    uploadMsg.className = "sub-upload-msg is-ok";
+                    uploadMsg.textContent = "Đã lưu trực tiếp lên Google Drive và bật cho tất cả người xem.";
+                    RN.toast("Đã lưu phụ đề lên Google Drive!");
+                } else {
+                    uploadMsg.className = "sub-upload-msg is-warn";
+                    uploadMsg.textContent = data.fallback_reason
+                        ? "Đã lưu dự phòng trên máy chủ cho mọi người xem. Lý do: " + data.fallback_reason
+                        : "Đã lưu trên máy chủ và bật cho tất cả người xem.";
+                    RN.toast("Đã lưu phụ đề trên máy chủ (tất cả người xem đều thấy)");
+                }
+            } catch (err) {
+                uploadMsg.hidden = false;
+                uploadMsg.className = "sub-upload-msg is-err";
+                uploadMsg.textContent = err.message || "Không tải lên được phụ đề";
+                RN.toast(err.message || "Lỗi khi tải lên phụ đề");
+            } finally {
+                submitBtn.disabled = false;
+                submitBtn.textContent = prevText;
+            }
+        });
+    }
+
+    localSubBtn.addEventListener("click", openSubtitleManager);
+    localSubInput.addEventListener("change", async function () {
+        const file = localSubInput.files && localSubInput.files[0];
+        if (!file) return;
+        await loadLocalSubtitleFile(file);
+        localSubInput.value = "";
     });
 
     /* Playback Speed & Volume Memory --------------------------------------- */

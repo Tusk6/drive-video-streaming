@@ -668,6 +668,41 @@
             "Dọn bộ nhớ đệm video & ảnh tạm",
         ]);
 
+        const oauthStatusPill = el("div", { class: "oauth-status-pill", text: "Đang kiểm tra trạng thái OAuth..." });
+        const oauthClientId = el("input", {
+            class: "field",
+            placeholder: "Google OAuth Client ID",
+            autocomplete: "off",
+            "aria-label": "Google OAuth Client ID",
+        });
+        const oauthClientSecret = el("input", {
+            class: "field",
+            type: "password",
+            placeholder: "Google OAuth Client Secret",
+            autocomplete: "off",
+            "aria-label": "Google OAuth Client Secret",
+        });
+        const oauthRefreshToken = el("input", {
+            class: "field",
+            type: "password",
+            placeholder: "Google OAuth Refresh Token",
+            autocomplete: "off",
+            "aria-label": "Google OAuth Refresh Token",
+        });
+        const oauthSaveBtn = el("button", { class: "btn btn-primary btn-sm", type: "button", text: "Lưu & kiểm tra" });
+        const oauthClearBtn = el("button", { class: "btn btn-ghost btn-sm", type: "button", text: "Gỡ cấu hình" });
+
+        function renderOauthStatus(configured, source) {
+            if (configured) {
+                oauthStatusPill.classList.add("is-connected");
+                oauthStatusPill.textContent =
+                    "Đã kết nối OAuth Google Drive" + (source === "env" ? " (từ biến môi trường)" : " (từ Cài đặt)");
+            } else {
+                oauthStatusPill.classList.remove("is-connected");
+                oauthStatusPill.textContent = "Chưa gắn OAuth — tự động lưu dự phòng trên máy chủ";
+            }
+        }
+
         function renderStorageInfo(st) {
             clear(storageBox);
             if (!st) {
@@ -688,13 +723,69 @@
                     el("i", { style: "width:" + pct + "%" }),
                 ]));
             }
+            const volMb = (
+                Number(st.custom_covers_mb || 0) +
+                Number(st.custom_subs_mb || 0) +
+                Number(st.db_mb || 0)
+            ).toFixed(2);
             storageBox.appendChild(el("div", { class: "storage-breakdown meta-line" }, [
                 el("span", { text: (st.cache_separated ? "Đệm video (ổ tạm): " : "Đệm video: ") + st.video_cache_mb + " / " + st.video_limit_mb + " MB (" + st.cached_chunks + " mảnh)" }),
                 el("span", { text: "Ảnh tạm: " + st.image_cache_mb + " MB" }),
-                el("span", { text: "Bìa tùy chỉnh & CSDL (Volume): " + (Number(st.custom_covers_mb || 0) + Number(st.db_mb || 0)).toFixed(2) + " MB" }),
+                el("span", { text: "Phụ đề máy chủ: " + Number(st.custom_subs_count || 0) + " tệp (" + Number(st.custom_subs_mb || 0) + " MB)" }),
+                el("span", { text: "Bìa tùy chỉnh, phụ đề & CSDL (Volume): " + volMb + " MB" }),
             ]));
             adminWrap.hidden = !st.admin_required;
+            renderOauthStatus(Boolean(st.oauth_configured), st.oauth_source || "");
         }
+
+        oauthSaveBtn.addEventListener("click", async function () {
+            if (adminInput.value.trim()) store.set(KEYS.adminToken, adminInput.value.trim());
+            oauthSaveBtn.disabled = true;
+            try {
+                const res = await fetch("/api/settings/drive-oauth", {
+                    method: "POST",
+                    headers: adminHeaders({ "Content-Type": "application/json" }),
+                    body: JSON.stringify({
+                        client_id: oauthClientId.value.trim(),
+                        client_secret: oauthClientSecret.value.trim(),
+                        refresh_token: oauthRefreshToken.value.trim(),
+                    }),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error((data && data.detail) || "Không lưu được OAuth 2.0");
+                renderOauthStatus(Boolean(data.oauth_configured), "db");
+                oauthClientSecret.value = "";
+                oauthRefreshToken.value = "";
+                toast("Đã xác thực và lưu OAuth 2.0 Google Drive!");
+            } catch (err) {
+                toast(err.message || "Lỗi xác thực OAuth 2.0");
+            } finally {
+                oauthSaveBtn.disabled = false;
+            }
+        });
+
+        oauthClearBtn.addEventListener("click", async function () {
+            if (adminInput.value.trim()) store.set(KEYS.adminToken, adminInput.value.trim());
+            oauthClearBtn.disabled = true;
+            try {
+                const res = await fetch("/api/settings/drive-oauth", {
+                    method: "POST",
+                    headers: adminHeaders({ "Content-Type": "application/json" }),
+                    body: JSON.stringify({ client_id: "", client_secret: "", refresh_token: "" }),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error((data && data.detail) || "Không gỡ được OAuth 2.0");
+                renderOauthStatus(Boolean(data.oauth_configured), "");
+                oauthClientId.value = "";
+                oauthClientSecret.value = "";
+                oauthRefreshToken.value = "";
+                toast("Đã gỡ cấu hình OAuth lưu trong Cài đặt");
+            } catch (err) {
+                toast(err.message || "Lỗi khi gỡ cấu hình OAuth");
+            } finally {
+                oauthClearBtn.disabled = false;
+            }
+        });
 
         fetch("/api/storage")
             .then(function (r) { return r.ok ? r.json() : null; })
@@ -776,6 +867,14 @@
                 storageBox,
                 adminWrap,
                 el("div", { class: "field-row" }, [purgeCacheBtn]),
+            ]),
+            el("section", { class: "dialog-section" }, [
+                el("h3", { text: "Lưu phụ đề lên Google Drive cá nhân (OAuth 2.0)" }),
+                el("p", { text: "Google Drive cá nhân (My Drive) không cho phép Service Account tải tệp mới do giới hạn 0 GB. Gắn OAuth 2.0 của bạn để lưu thẳng phụ đề lên Drive; nếu chưa gắn, hệ thống vẫn tự động lưu dự phòng trên máy chủ cho mọi người xem." }),
+                oauthStatusPill,
+                el("div", { class: "field-row" }, [oauthClientId]),
+                el("div", { class: "field-row" }, [oauthClientSecret, oauthRefreshToken]),
+                el("div", { class: "field-row" }, [oauthSaveBtn, oauthClearBtn]),
             ]),
             el("section", { class: "dialog-section" }, [
                 el("h3", { text: "Nguồn bìa phim & mô tả tự động" }),

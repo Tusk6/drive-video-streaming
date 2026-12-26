@@ -45,12 +45,15 @@ CACHE_DIR = CACHE_ROOT / "cache"
 SUBTITLE_CACHE_DIR = CACHE_DIR / "_subtitles"
 IMAGE_CACHE_DIR = CACHE_ROOT / "images"
 COVERS_DIR = DATA_DIR / "covers"
+CUSTOM_SUBS_DIR = DATA_DIR / "subtitles"
 DB_FILE = DATA_DIR / "progress.db"
 LOCAL_SERVICE_ACCOUNT_FILE = BASE_DIR / "service-account.json"
 
 SITE_NAME = os.getenv("SITE_NAME", "Rạp Nhà").strip() or "Rạp Nhà"
 DRIVE_ROOT_FOLDER_ID = os.getenv("DRIVE_ROOT_FOLDER_ID", "1-l0SF3-SpaN3GopA5R2Aezqc17y539C9")
 DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files/"
+DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 CHUNK_SIZE = 8 * 1024 * 1024
 # Tuned for Railway's 500 MB volume by default (~240 MiB video cache + ~36 MiB image cache + >=96 MiB free reserve).
 MAX_CACHE_TOTAL = int(os.getenv("MAX_CACHE_BYTES", str(240 * 1024 * 1024)))
@@ -177,11 +180,32 @@ class AutoFetchPayload(BaseModel):
     mode: str = "missing"
 
 
+class SubtitleUploadPayload(BaseModel):
+    filename: str = "subtitle.srt"
+    content_base64: str = ""
+    lang: str = "vi"
+    label: str = ""
+    set_default: bool = True
+    target: str = "auto"
+
+
+class OAuthSettingPayload(BaseModel):
+    client_id: str = ""
+    client_secret: str = ""
+    refresh_token: str = ""
+
+
+class DriveUploadFallbackError(RuntimeError):
+    """Raised when uploading a subtitle directly to Google Drive fails and should fall back to server storage."""
+
+
 storage_lock = threading.Lock()
 storage_initialized = False
 
 credentials_instance = None
 credentials_lock = threading.Lock()
+oauth_token_lock = threading.Lock()
+oauth_token_cache = {"token": "", "expires_at": 0.0, "sig": ""}
 thread_local = threading.local()
 
 metadata_cache = {}
@@ -200,6 +224,8 @@ refresh_cooldown_lock = threading.Lock()
 
 title_meta = {}
 custom_meta = {}
+custom_subtitles_by_key = {}
+custom_subtitles_by_video = {}
 app_settings = {}
 meta_lock = threading.Lock()
 enrich_guard = threading.Lock()
@@ -243,7 +269,7 @@ def _remove_dir_contents_and_self(path: Path):
 
 
 def _activate_data_dir(target_dir: Path, cache_root: Path = None):
-    global DATA_DIR, CACHE_ROOT, CACHE_DIR, SUBTITLE_CACHE_DIR, IMAGE_CACHE_DIR, COVERS_DIR, DB_FILE
+    global DATA_DIR, CACHE_ROOT, CACHE_DIR, SUBTITLE_CACHE_DIR, IMAGE_CACHE_DIR, COVERS_DIR, CUSTOM_SUBS_DIR, DB_FILE
     DATA_DIR = target_dir
     if cache_root is not None:
         CACHE_ROOT = cache_root
@@ -258,6 +284,7 @@ def _activate_data_dir(target_dir: Path, cache_root: Path = None):
     SUBTITLE_CACHE_DIR = CACHE_DIR / "_subtitles"
     IMAGE_CACHE_DIR = CACHE_ROOT / "images"
     COVERS_DIR = DATA_DIR / "covers"
+    CUSTOM_SUBS_DIR = DATA_DIR / "subtitles"
     DB_FILE = DATA_DIR / "progress.db"
 
     # Rescue maxed-out 500 MB Railway volumes FIRST: wipe legacy cache/images folders inside DATA_DIR
@@ -274,8 +301,9 @@ def _activate_data_dir(target_dir: Path, cache_root: Path = None):
     SUBTITLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     COVERS_DIR.mkdir(parents=True, exist_ok=True)
+    CUSTOM_SUBS_DIR.mkdir(parents=True, exist_ok=True)
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _purge_temp_files(CACHE_DIR, IMAGE_CACHE_DIR, COVERS_DIR)
+    _purge_temp_files(CACHE_DIR, IMAGE_CACHE_DIR, COVERS_DIR, CUSTOM_SUBS_DIR)
     evict_cache()
     evict_images()
     probe = DATA_DIR / ".write_probe"
@@ -298,6 +326,7 @@ def ensure_storage():
         init_db()
         load_title_meta()
         load_custom_meta()
+        load_custom_subtitles()
         load_app_settings()
         storage_initialized = True
 
@@ -371,6 +400,23 @@ def init_db():
             "key TEXT PRIMARY KEY, "
             "value TEXT NOT NULL"
             ")"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS custom_subtitles ("
+            "sub_key TEXT PRIMARY KEY, "
+            "video_key TEXT NOT NULL, "
+            "label TEXT NOT NULL, "
+            "lang TEXT NOT NULL DEFAULT 'vi', "
+            "filename TEXT NOT NULL, "
+            "original_name TEXT NOT NULL DEFAULT '', "
+            "size INTEGER NOT NULL DEFAULT 0, "
+            "is_default INTEGER NOT NULL DEFAULT 0, "
+            "created_at INTEGER NOT NULL"
+            ")"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_custom_subtitles_video "
+            "ON custom_subtitles (video_key, created_at DESC)"
         )
 
     _run_db_write(_setup)
@@ -483,6 +529,119 @@ def save_app_setting(key, value):
             app_settings.pop(key, None)
 
 
+def _rebuild_custom_subtitles_index_locked(records_by_key):
+    custom_subtitles_by_key.clear()
+    custom_subtitles_by_video.clear()
+    for rec in records_by_key.values():
+        custom_subtitles_by_key[rec["sub_key"]] = rec
+        custom_subtitles_by_video.setdefault(rec["video_key"], []).append(rec)
+    for items in custom_subtitles_by_video.values():
+        items.sort(
+            key=lambda r: (
+                0 if r.get("is_default") else 1,
+                -int(r.get("created_at") or 0),
+                natural_sort_key(r.get("label") or ""),
+            )
+        )
+
+
+def load_custom_subtitles():
+    connection = db_connect()
+    try:
+        rows = connection.execute(
+            "SELECT sub_key, video_key, label, lang, filename, original_name, size, is_default, created_at "
+            "FROM custom_subtitles ORDER BY created_at DESC"
+        ).fetchall()
+    finally:
+        connection.close()
+    loaded = {}
+    for sub_key, video_key, label, lang, filename, original_name, size, is_default, created_at in rows:
+        loaded[sub_key] = {
+            "sub_key": str(sub_key),
+            "video_key": str(video_key),
+            "label": str(label),
+            "lang": str(lang or "vi"),
+            "filename": str(filename),
+            "original_name": str(original_name or ""),
+            "size": int(size or 0),
+            "is_default": bool(is_default),
+            "created_at": int(created_at or 0),
+        }
+    with meta_lock:
+        _rebuild_custom_subtitles_index_locked(loaded)
+
+
+def save_custom_subtitle_db(record):
+    now = int(record.get("created_at") or time.time())
+    clean = {
+        "sub_key": str(record["sub_key"]),
+        "video_key": str(record["video_key"]),
+        "label": str(record["label"]),
+        "lang": str(record.get("lang") or "vi"),
+        "filename": str(record["filename"]),
+        "original_name": str(record.get("original_name") or ""),
+        "size": int(record.get("size") or 0),
+        "is_default": bool(record.get("is_default")),
+        "created_at": now,
+    }
+
+    def _write(conn):
+        if clean["is_default"]:
+            conn.execute(
+                "UPDATE custom_subtitles SET is_default=0 WHERE video_key=?",
+                (clean["video_key"],),
+            )
+        conn.execute(
+            "INSERT INTO custom_subtitles "
+            "(sub_key, video_key, label, lang, filename, original_name, size, is_default, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(sub_key) DO UPDATE SET "
+            "label=excluded.label, lang=excluded.lang, filename=excluded.filename, "
+            "original_name=excluded.original_name, size=excluded.size, "
+            "is_default=excluded.is_default, created_at=excluded.created_at",
+            (
+                clean["sub_key"],
+                clean["video_key"],
+                clean["label"],
+                clean["lang"],
+                clean["filename"],
+                clean["original_name"],
+                clean["size"],
+                1 if clean["is_default"] else 0,
+                clean["created_at"],
+            ),
+        )
+
+    _run_db_write(_write)
+    with meta_lock:
+        updated = dict(custom_subtitles_by_key)
+        if clean["is_default"]:
+            for k, existing in list(updated.items()):
+                if existing["video_key"] == clean["video_key"] and k != clean["sub_key"]:
+                    copy_rec = dict(existing)
+                    copy_rec["is_default"] = False
+                    updated[k] = copy_rec
+        updated[clean["sub_key"]] = clean
+        _rebuild_custom_subtitles_index_locked(updated)
+    return clean
+
+
+def delete_custom_subtitle_db(sub_key):
+    with meta_lock:
+        old = custom_subtitles_by_key.get(sub_key)
+    _run_db_write(lambda conn: conn.execute("DELETE FROM custom_subtitles WHERE sub_key=?", (sub_key,)))
+    with meta_lock:
+        updated = dict(custom_subtitles_by_key)
+        popped = updated.pop(sub_key, None) or old
+        _rebuild_custom_subtitles_index_locked(updated)
+    if popped and popped.get("filename"):
+        try:
+            (CUSTOM_SUBS_DIR / popped["filename"]).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return popped
+
+
 # ---------------------------------------------------------------------------
 # Google credentials & HTTP
 # ---------------------------------------------------------------------------
@@ -503,13 +662,13 @@ def get_credentials():
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=503, detail="GOOGLE_SERVICE_ACCOUNT_JSON is not valid JSON") from exc
         credentials_instance = service_account.Credentials.from_service_account_info(
-            info, scopes=["https://www.googleapis.com/auth/drive.readonly"]
+            info, scopes=["https://www.googleapis.com/auth/drive"]
         )
         return credentials_instance
 
     if LOCAL_SERVICE_ACCOUNT_FILE.exists():
         credentials_instance = service_account.Credentials.from_service_account_file(
-            str(LOCAL_SERVICE_ACCOUNT_FILE), scopes=["https://www.googleapis.com/auth/drive.readonly"]
+            str(LOCAL_SERVICE_ACCOUNT_FILE), scopes=["https://www.googleapis.com/auth/drive"]
         )
         return credentials_instance
 
@@ -546,6 +705,95 @@ def drive_headers(extra=None):
     if extra:
         headers.update(extra)
     return headers
+
+
+def _get_oauth_config():
+    with meta_lock:
+        db_cid = str(app_settings.get("oauth_client_id") or "").strip()
+        db_csec = str(app_settings.get("oauth_client_secret") or "").strip()
+        db_rtok = str(app_settings.get("oauth_refresh_token") or "").strip()
+    if db_cid and db_csec and db_rtok:
+        return db_cid, db_csec, db_rtok, "db"
+
+    env_cid = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    env_csec = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+    env_rtok = os.getenv("GOOGLE_OAUTH_REFRESH_TOKEN", "").strip()
+    if env_cid and env_csec and env_rtok:
+        return env_cid, env_csec, env_rtok, "env"
+
+    raw_json = os.getenv("GOOGLE_OAUTH_JSON", "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                j_cid = str(parsed.get("client_id") or "").strip()
+                j_csec = str(parsed.get("client_secret") or "").strip()
+                j_rtok = str(parsed.get("refresh_token") or "").strip()
+                if j_cid and j_csec and j_rtok:
+                    return j_cid, j_csec, j_rtok, "env"
+        except (TypeError, ValueError):
+            pass
+
+    return "", "", "", ""
+
+
+def has_oauth_credentials():
+    cid, csec, rtok, _ = _get_oauth_config()
+    return bool(cid and csec and rtok)
+
+
+def drive_upload_mode():
+    return "oauth" if has_oauth_credentials() else "hybrid"
+
+
+def _request_oauth_token(client_id, client_secret, refresh_token):
+    try:
+        response = get_session().post(
+            OAUTH_TOKEN_URL,
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+            timeout=(10, 20),
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Không kết nối được Google OAuth: {exc}") from exc
+
+    try:
+        data = response.json() if response.content else {}
+    except ValueError:
+        data = {}
+    status = response.status_code
+    response.close()
+
+    if status != 200 or not data.get("access_token"):
+        err_msg = data.get("error_description") or data.get("error") or f"HTTP {status}"
+        raise RuntimeError(f"OAuth 2.0 refresh thất bại: {err_msg}")
+
+    expires_in = int(data.get("expires_in") or 3600)
+    return str(data["access_token"]), time.time() + max(60, expires_in - 60)
+
+
+def get_oauth_access_token(force_refresh=False):
+    cid, csec, rtok, _ = _get_oauth_config()
+    if not (cid and csec and rtok):
+        raise RuntimeError("Chưa cấu hình Google OAuth 2.0")
+    sig = hashlib.sha256(f"{cid}:{csec}:{rtok}".encode("utf-8")).hexdigest()[:16]
+    with oauth_token_lock:
+        if (
+            not force_refresh
+            and oauth_token_cache["token"]
+            and oauth_token_cache["sig"] == sig
+            and time.time() < oauth_token_cache["expires_at"]
+        ):
+            return oauth_token_cache["token"]
+        token, expires_at = _request_oauth_token(cid, csec, rtok)
+        oauth_token_cache["token"] = token
+        oauth_token_cache["expires_at"] = expires_at
+        oauth_token_cache["sig"] = sig
+        return token
 
 
 def _extract_drive_error(response):
@@ -821,9 +1069,12 @@ def parse_subtitle_label(video_stem, subtitle_name):
         prefix = v_fold + sep
         if s_fold.startswith(prefix):
             suffix = sub_stem[len(prefix):].strip(" ._-")
-            token = suffix.split(".")[0].casefold()
+            parts = [p.strip() for p in suffix.split(".") if p.strip()]
+            token = parts[0].casefold() if parts else ""
             if token in LANGUAGE_LABELS:
-                return LANGUAGE_LABELS[token]
+                base_label, lang = LANGUAGE_LABELS[token]
+                extra = " ".join(parts[1:]).strip()
+                return (f"{base_label} ({extra})" if extra else base_label), lang
             if suffix:
                 return suffix, "und"
     return None
@@ -850,15 +1101,251 @@ def attach_subtitles(video_items, subtitle_items, subtitles_by_key):
                 "label": label,
                 "lang": lang,
             }
-            matched.append({"key": sub_key, "label": label, "lang": lang})
+            matched.append({"key": sub_key, "label": label, "lang": lang, "name": sub["name"]})
         video["subtitles"] = matched
+
+
+def get_video_subtitles(video_key, drive_subs=None):
+    merged = []
+    for sub in (drive_subs or []):
+        merged.append({
+            "key": sub["key"],
+            "label": sub.get("label") or "Phụ đề Drive",
+            "lang": sub.get("lang") or "und",
+            "source": "drive",
+            "is_default": False,
+            "name": sub.get("name") or "",
+            "_created_at": 0,
+        })
+    with meta_lock:
+        server_subs = list(custom_subtitles_by_video.get(video_key, ()))
+    for rec in server_subs:
+        merged.append({
+            "key": rec["sub_key"],
+            "label": rec["label"],
+            "lang": rec.get("lang") or "vi",
+            "source": "server",
+            "is_default": bool(rec.get("is_default")),
+            "name": rec.get("original_name") or rec.get("filename") or "",
+            "_created_at": int(rec.get("created_at") or 0),
+        })
+    merged.sort(
+        key=lambda s: (
+            0 if s["is_default"] else 1,
+            0 if s["lang"] == "vi" else 1,
+            -s["_created_at"],
+            natural_sort_key(s["label"]),
+        )
+    )
+    return [
+        {
+            "key": s["key"],
+            "label": s["label"],
+            "lang": s["lang"],
+            "source": s["source"],
+            "is_default": s["is_default"],
+            "name": s["name"],
+        }
+        for s in merged
+    ]
+
+
+def _sanitize_subtitle_lang(raw_lang):
+    code = re.sub(r"[^a-z]", "", str(raw_lang or "").strip().lower())
+    if code in LANGUAGE_LABELS:
+        return LANGUAGE_LABELS[code][1]
+    if 2 <= len(code) <= 3:
+        return code
+    return "und"
+
+
+def _build_drive_subtitle_filename(video, lang, label, ext):
+    video_stem = Path(video["name"]).stem
+    default_label = LANGUAGE_LABELS.get(lang, ("", lang))[0]
+    clean_label = re.sub(r'[\\/:*?"<>|]+', " ", str(label or "")).strip()
+    clean_label = re.sub(r"\s+", " ", clean_label).strip(" ._-")[:48]
+    use_custom = bool(
+        clean_label
+        and clean_label.casefold() != default_label.casefold()
+        and clean_label.casefold() != "phụ đề"
+    )
+    base = f"{video_stem}.{lang}.{clean_label}" if use_custom else f"{video_stem}.{lang}"
+    existing_names = {
+        str(s.get("name") or "").casefold()
+        for s in (video.get("subtitles") or [])
+    }
+    candidate = f"{base}{ext}"
+    if candidate.casefold() not in existing_names:
+        return candidate
+    for idx in range(2, 100):
+        candidate = f"{base}.{idx}{ext}"
+        if candidate.casefold() not in existing_names:
+            return candidate
+    return f"{base}.{int(time.time())}{ext}"
+
+
+def _extract_drive_error_info(response):
+    status = response.status_code
+    reason = ""
+    message = f"HTTP {status}"
+    try:
+        payload = response.json()
+        err = payload.get("error") or {}
+        if isinstance(err, dict):
+            if err.get("message"):
+                message = str(err["message"])
+            errors = err.get("errors") or []
+            if errors and isinstance(errors[0], dict):
+                reason = str(errors[0].get("reason") or "")
+    except Exception:
+        pass
+    return status, reason, message
+
+
+def _upload_subtitle_to_drive(video, raw_bytes, ext, lang, label):
+    parent_id = video.get("parent_id")
+    if not parent_id:
+        raise DriveUploadFallbackError("Không xác định được thư mục Google Drive của video")
+
+    if has_oauth_credentials():
+        auth_kind = "oauth"
+        try:
+            access_token = get_oauth_access_token()
+        except RuntimeError as exc:
+            raise DriveUploadFallbackError(f"OAuth 2.0 chưa hợp lệ ({exc}) — đã tự động lưu trên máy chủ") from exc
+    else:
+        auth_kind = "service_account"
+        try:
+            access_token = get_access_token()
+        except Exception as exc:
+            raise DriveUploadFallbackError(f"Không lấy được token Google Drive ({exc}) — đã tự động lưu trên máy chủ") from exc
+
+    target_name = _build_drive_subtitle_filename(video, lang, label, ext)
+    metadata_json = json.dumps(
+        {"name": target_name, "parents": [parent_id]},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    media_mime = "text/vtt; charset=utf-8" if ext == ".vtt" else "application/x-subrip; charset=utf-8"
+    boundary = f"rn_sub_{hashlib.sha256(os.urandom(16)).hexdigest()[:24]}"
+
+    body = (
+        f"--{boundary}\r\n"
+        "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+    ).encode("utf-8") + metadata_json + (
+        f"\r\n--{boundary}\r\n"
+        f"Content-Type: {media_mime}\r\n\r\n"
+    ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    try:
+        response = get_session().post(
+            DRIVE_UPLOAD_URL,
+            params={
+                "uploadType": "multipart",
+                "supportsAllDrives": "true",
+                "fields": "id,name,size,modifiedTime",
+            },
+            headers={
+                "Authorization": "Bearer " + access_token,
+                "Content-Type": f"multipart/related; boundary={boundary}",
+            },
+            data=body,
+            timeout=(10, 45),
+        )
+    except requests.RequestException as exc:
+        raise DriveUploadFallbackError(
+            f"Không kết nối được Google Drive khi tải lên ({exc}) — đã tự động lưu trên máy chủ"
+        ) from exc
+
+    if response.status_code != 200:
+        status, reason, message = _extract_drive_error_info(response)
+        response.close()
+        low_reason = reason.casefold()
+        low_msg = message.casefold()
+        if "storagequotaexceeded" in low_reason or "storage quota" in low_msg:
+            if auth_kind == "service_account":
+                raise DriveUploadFallbackError(
+                    "Drive cá nhân không cấp dung lượng upload cho Service Account (cần gắn OAuth 2.0 trong Cài đặt) — đã tự động lưu trên máy chủ"
+                )
+            raise DriveUploadFallbackError("Google Drive đã hết dung lượng trống — đã tự động lưu trên máy chủ")
+        if status in (401, 403):
+            if auth_kind == "oauth":
+                raise DriveUploadFallbackError(
+                    f"Tài khoản OAuth không có quyền ghi vào thư mục Drive ({message}) — đã tự động lưu trên máy chủ"
+                )
+            raise DriveUploadFallbackError(
+                "Service Account chưa có quyền ghi (Editor) trên Drive — đã tự động lưu trên máy chủ"
+            )
+        raise DriveUploadFallbackError(
+            f"Google Drive từ chối tải lên ({status}: {message}) — đã tự động lưu trên máy chủ"
+        )
+
+    uploaded = response.json()
+    response.close()
+    if not uploaded or not uploaded.get("id"):
+        raise DriveUploadFallbackError("Google Drive không trả về mã tệp — đã tự động lưu trên máy chủ")
+    return uploaded
+
+
+def _trash_drive_subtitle(file_id):
+    if has_oauth_credentials():
+        access_token = get_oauth_access_token()
+    else:
+        access_token = get_access_token()
+    try:
+        response = get_session().patch(
+            DRIVE_FILES_URL + file_id,
+            params={"supportsAllDrives": "true"},
+            headers={"Authorization": "Bearer " + access_token},
+            json={"trashed": True},
+            timeout=(10, 20),
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"Không kết nối được Google Drive để xóa phụ đề: {exc}") from exc
+    if response.status_code not in (200, 204):
+        status, _, message = _extract_drive_error_info(response)
+        response.close()
+        raise HTTPException(
+            status_code=502,
+            detail=f"Không xóa được phụ đề trên Google Drive ({status}: {message}). Hãy kiểm tra quyền ghi hoặc OAuth 2.0.",
+        )
+    response.close()
+
+
+def _save_custom_subtitle_file(sub_key, vtt_text):
+    ensure_storage()
+    CUSTOM_SUBS_DIR.mkdir(parents=True, exist_ok=True)
+    raw = vtt_text.encode("utf-8")
+    evict_cache(extra_needed=len(raw))
+    fname = f"{sub_key}.vtt"
+    target = CUSTOM_SUBS_DIR / fname
+    temp = target.with_suffix(f".{threading.get_ident()}.tmp")
+    try:
+        temp.write_bytes(raw)
+        os.replace(temp, target)
+    except OSError as exc:
+        evict_cache(force_limit=0)
+        evict_images(force_limit=0)
+        try:
+            temp.write_bytes(raw)
+            os.replace(temp, target)
+        except OSError:
+            raise HTTPException(
+                status_code=507,
+                detail="Ổ đĩa máy chủ đã hết chỗ trống, hãy bấm Dọn bộ nhớ đệm trong Cài đặt",
+            ) from exc
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return fname, len(raw)
 
 
 # ---------------------------------------------------------------------------
 # Library
 # ---------------------------------------------------------------------------
 
-def build_video_entry(item, entry_type, images, image_files=(), series_info=None, season_name=None):
+def build_video_entry(item, entry_type, images, image_files=(), series_info=None, season_name=None, parent_id=None):
     stem, ext = split_title_and_ext(item["name"])
     title, year = clean_title(item["name"])
     vmeta = item.get("videoMediaMetadata") or {}
@@ -879,6 +1366,7 @@ def build_video_entry(item, entry_type, images, image_files=(), series_info=None
         "year": year,
         "ext": ext,
         "id": item["id"],
+        "parent_id": parent_id,
         "size": int(item.get("size", 0) or 0),
         "modified_time": item.get("modifiedTime", ""),
         "type": entry_type,
@@ -920,7 +1408,10 @@ def _scan_series_folder(folder):
         return None, {}, {}
 
     episodes = [
-        build_video_entry(item, "episode", local_images, children["images"], series_info=series_meta)
+        build_video_entry(
+            item, "episode", local_images, children["images"],
+            series_info=series_meta, parent_id=folder["id"],
+        )
         for item in children["videos"]
     ]
     attach_subtitles(episodes, children["subs"], local_subs)
@@ -942,6 +1433,7 @@ def _scan_series_folder(folder):
             build_video_entry(
                 item, "episode", local_images, season["images"],
                 series_info=series_meta, season_name=season_folder["name"],
+                parent_id=season_folder["id"],
             )
             for item in season["videos"]
         ]
@@ -996,7 +1488,7 @@ def build_library(force=False):
 
         movies = []
         for item in root["videos"]:
-            entry = build_video_entry(item, "movie", images)
+            entry = build_video_entry(item, "movie", images, parent_id=DRIVE_ROOT_FOLDER_ID)
             stem = Path(item["name"]).stem
             entry["kind"] = "movie"
             entry["poster_img"] = register_file_image(images, find_image(stem, root["images"], POSTER_SUFFIXES))
@@ -1687,7 +2179,7 @@ def public_video(item):
         "modified_time": item.get("modified_time", ""),
         "duration": item.get("duration", 0),
         "resolution": item.get("resolution", ""),
-        "subtitles": item.get("subtitles", []),
+        "subtitles": get_video_subtitles(item["key"], item.get("subtitles", [])),
         "thumb": img_url(thumb_key, 480),
         "thumb_large": img_url(thumb_key, 1280),
     }
@@ -2402,7 +2894,9 @@ def storage_summary():
     video_bytes, cached_chunks = get_cache_stats()
     image_bytes, cached_images = directory_stats(IMAGE_CACHE_DIR, "*.img")
     cover_bytes, custom_covers = directory_stats(COVERS_DIR, "*.img")
+    custom_sub_bytes, custom_subs_count = directory_stats(CUSTOM_SUBS_DIR, "*.vtt")
     sub_bytes, _ = directory_stats(SUBTITLE_CACHE_DIR, "*.vtt")
+    _, _, _, oauth_source = _get_oauth_config()
     db_bytes = 0
     for suffix in ("", "-wal", "-shm"):
         p = Path(str(DB_FILE) + suffix)
@@ -2434,9 +2928,14 @@ def storage_summary():
         "cached_images": cached_images,
         "custom_covers_mb": round(cover_bytes / mb, 2),
         "custom_covers": custom_covers,
+        "custom_subs_mb": round(custom_sub_bytes / mb, 2),
+        "custom_subs_count": custom_subs_count,
         "db_mb": round(db_bytes / mb, 2),
         "admin_required": bool(CACHE_ADMIN_TOKEN),
         "tmdb_enabled": tmdb_enabled(),
+        "oauth_configured": bool(oauth_source),
+        "oauth_source": oauth_source,
+        "drive_upload_mode": drive_upload_mode(),
     }
 
 
@@ -2521,6 +3020,55 @@ def api_save_tmdb_key(payload: TmdbSettingPayload, request: Request):
     if cleaned and library_cache is not None:
         schedule_enrichment(force=True)
     return {"ok": True, "tmdb_enabled": tmdb_enabled()}
+
+
+@app.post("/api/settings/drive-oauth")
+def api_save_drive_oauth(payload: OAuthSettingPayload, request: Request):
+    require_write_permission(request)
+    ensure_storage()
+    cid = str(payload.client_id or "").strip()
+    csec = str(payload.client_secret or "").strip()
+    rtok = str(payload.refresh_token or "").strip()
+
+    if not cid and not csec and not rtok:
+        save_app_setting("oauth_client_id", "")
+        save_app_setting("oauth_client_secret", "")
+        save_app_setting("oauth_refresh_token", "")
+        with oauth_token_lock:
+            oauth_token_cache["token"] = ""
+            oauth_token_cache["expires_at"] = 0.0
+            oauth_token_cache["sig"] = ""
+        return {
+            "ok": True,
+            "oauth_configured": has_oauth_credentials(),
+            "drive_upload_mode": drive_upload_mode(),
+        }
+
+    if not (cid and csec and rtok):
+        raise HTTPException(
+            status_code=400,
+            detail="Vui lòng nhập đầy đủ cả 3 trường: Client ID, Client Secret và Refresh Token.",
+        )
+
+    try:
+        token, expires_at = _request_oauth_token(cid, csec, rtok)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    save_app_setting("oauth_client_id", cid)
+    save_app_setting("oauth_client_secret", csec)
+    save_app_setting("oauth_refresh_token", rtok)
+    sig = hashlib.sha256(f"{cid}:{csec}:{rtok}".encode("utf-8")).hexdigest()[:16]
+    with oauth_token_lock:
+        oauth_token_cache["token"] = token
+        oauth_token_cache["expires_at"] = expires_at
+        oauth_token_cache["sig"] = sig
+
+    return {
+        "ok": True,
+        "oauth_configured": True,
+        "drive_upload_mode": drive_upload_mode(),
+    }
 
 
 @app.get("/api/videos")
@@ -2968,9 +3516,213 @@ def search_external_metadata(q: str = "", kind: str = "movie"):
     return {"results": results[:10]}
 
 
+@app.get("/api/video/{video_key}/subtitles")
+def list_video_subtitles(video_key: str):
+    ensure_storage()
+    key, video = get_video(video_key)
+    return {
+        "ok": True,
+        "subtitles": get_video_subtitles(key, video.get("subtitles", [])),
+        "oauth_configured": has_oauth_credentials(),
+        "drive_upload_mode": drive_upload_mode(),
+    }
+
+
+@app.post("/api/video/{video_key}/subtitles")
+def upload_video_subtitle(video_key: str, payload: SubtitleUploadPayload, request: Request):
+    require_write_permission(request)
+    ensure_storage()
+    key, video = get_video(video_key)
+
+    orig_name = Path(str(payload.filename or "subtitle.srt").replace("\\", "/")).name.strip()[:200]
+    ext = Path(orig_name).suffix.lower()
+    if ext not in SUBTITLE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ tệp phụ đề định dạng .srt hoặc .vtt")
+
+    raw_b64 = str(payload.content_base64 or "").strip()
+    if not raw_b64:
+        raise HTTPException(status_code=400, detail="Tệp phụ đề trống")
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=False)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Dữ liệu tệp phụ đề không hợp lệ") from exc
+
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Tệp phụ đề trống")
+    if len(raw_bytes) > MAX_SUBTITLE_BYTES:
+        raise HTTPException(status_code=413, detail="Tệp phụ đề vượt quá giới hạn 5 MB")
+
+    decoded = decode_subtitle_bytes(raw_bytes)
+    vtt_text = srt_to_webvtt(decoded)
+    if "-->" not in vtt_text:
+        raise HTTPException(status_code=400, detail="Tệp không chứa mốc thời gian phụ đề hợp lệ")
+
+    lang = _sanitize_subtitle_lang(payload.lang)
+    default_label = LANGUAGE_LABELS.get(lang, ("Phụ đề", lang))[0]
+    label = str(payload.label or "").strip()[:80] or default_label
+    target = str(payload.target or "auto").strip().lower()
+
+    fallback_reason = ""
+    if target != "server":
+        try:
+            uploaded = _upload_subtitle_to_drive(video, raw_bytes, ext, lang, label)
+            sub_key = make_key("sub:" + uploaded["id"])
+            SUBTITLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                (SUBTITLE_CACHE_DIR / f"{uploaded['id']}.vtt").write_text(vtt_text, encoding="utf-8")
+            except OSError:
+                pass
+
+            parsed = parse_subtitle_label(Path(video["name"]).stem, uploaded.get("name", ""))
+            final_label, final_lang = parsed if parsed else (label, lang)
+            sub_entry = {
+                "key": sub_key,
+                "id": uploaded["id"],
+                "name": uploaded.get("name") or orig_name,
+                "size": int(uploaded.get("size") or len(raw_bytes)),
+                "label": final_label,
+                "lang": final_lang,
+            }
+            with library_lock:
+                if library_cache is not None:
+                    library_cache["subtitles_by_key"][sub_key] = sub_entry
+                    cached_video = library_cache["by_key"].get(key)
+                    if cached_video is not None:
+                        existing_subs = list(cached_video.get("subtitles") or [])
+                        existing_subs = [s for s in existing_subs if s.get("key") != sub_key]
+                        existing_subs.append({
+                            "key": sub_key,
+                            "label": final_label,
+                            "lang": final_lang,
+                            "name": sub_entry["name"],
+                        })
+                        cached_video["subtitles"] = existing_subs
+            current_video = (
+                library_cache["by_key"].get(key) if library_cache is not None else None
+            ) or video
+            refreshed_subs = get_video_subtitles(key, current_video.get("subtitles", []))
+            chosen = next((s for s in refreshed_subs if s["key"] == sub_key), {
+                "key": sub_key,
+                "label": final_label,
+                "lang": final_lang,
+                "source": "drive",
+                "is_default": False,
+                "name": sub_entry["name"],
+            })
+            return {
+                "ok": True,
+                "stored_in": "drive",
+                "fallback_reason": "",
+                "subtitle": chosen,
+                "subtitles": refreshed_subs,
+            }
+        except DriveUploadFallbackError as exc:
+            fallback_reason = str(exc)
+
+    sub_key = make_key(f"csub:{key}:{time.time_ns()}:{len(raw_bytes)}")
+    fname, saved_size = _save_custom_subtitle_file(sub_key, vtt_text)
+    saved = save_custom_subtitle_db({
+        "sub_key": sub_key,
+        "video_key": key,
+        "label": label,
+        "lang": lang,
+        "filename": fname,
+        "original_name": orig_name,
+        "size": saved_size,
+        "is_default": bool(payload.set_default),
+        "created_at": int(time.time()),
+    })
+    refreshed_subs = get_video_subtitles(key, video.get("subtitles", []))
+    chosen = next((s for s in refreshed_subs if s["key"] == sub_key), {
+        "key": saved["sub_key"],
+        "label": saved["label"],
+        "lang": saved["lang"],
+        "source": "server",
+        "is_default": saved["is_default"],
+        "name": saved["original_name"],
+    })
+    return {
+        "ok": True,
+        "stored_in": "server",
+        "fallback_reason": fallback_reason,
+        "subtitle": chosen,
+        "subtitles": refreshed_subs,
+    }
+
+
+@app.delete("/api/video/{video_key}/subtitles/{sub_key}")
+def delete_video_subtitle(video_key: str, sub_key: str, request: Request):
+    require_write_permission(request)
+    ensure_storage()
+    key, video = get_video(video_key)
+    skey = sub_key.strip().lower()
+
+    with meta_lock:
+        server_rec = custom_subtitles_by_key.get(skey)
+    if server_rec is not None:
+        if server_rec["video_key"] != key:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phụ đề này trên video")
+        delete_custom_subtitle_db(skey)
+        return {
+            "ok": True,
+            "removed_from": "server",
+            "subtitles": get_video_subtitles(key, video.get("subtitles", [])),
+        }
+
+    attached = any(s.get("key") == skey for s in (video.get("subtitles") or []))
+    lib = build_library()
+    drive_meta = lib["subtitles_by_key"].get(skey) if attached else None
+    if drive_meta is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phụ đề này trên video")
+
+    _trash_drive_subtitle(drive_meta["id"])
+    with library_lock:
+        if library_cache is not None:
+            library_cache["subtitles_by_key"].pop(skey, None)
+            cached_video = library_cache["by_key"].get(key)
+            if cached_video is not None:
+                cached_video["subtitles"] = [
+                    s for s in (cached_video.get("subtitles") or []) if s.get("key") != skey
+                ]
+    try:
+        (SUBTITLE_CACHE_DIR / f"{drive_meta['id']}.vtt").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    current_drive_subs = (
+        library_cache["by_key"].get(key, {}).get("subtitles", [])
+        if library_cache is not None
+        else []
+    )
+    return {
+        "ok": True,
+        "removed_from": "drive",
+        "subtitles": get_video_subtitles(key, current_drive_subs),
+    }
+
+
 @app.get("/api/subtitle/{sub_key}.vtt")
 def get_subtitle_vtt(sub_key: str):
-    vtt_text = fetch_subtitle_vtt(get_subtitle_meta(sub_key))
+    ensure_storage()
+    skey = sub_key.strip().lower()
+    with meta_lock:
+        custom_sub = custom_subtitles_by_key.get(skey)
+    if custom_sub is not None:
+        path = CUSTOM_SUBS_DIR / custom_sub["filename"]
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="Subtitle file not found")
+        try:
+            vtt_text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Could not read subtitle file") from exc
+        return Response(
+            content=vtt_text,
+            media_type="text/vtt; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+    vtt_text = fetch_subtitle_vtt(get_subtitle_meta(skey))
     return Response(content=vtt_text, media_type="text/vtt; charset=utf-8", headers={"Cache-Control": "public, max-age=3600"})
 
 
