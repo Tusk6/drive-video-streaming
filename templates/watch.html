@@ -39,8 +39,9 @@
 
     <div id="watch-layout" class="watch-layout">
         <main>
-            <section class="stage" aria-label="Trình phát video">
+            <section id="stage" class="stage" aria-label="Trình phát video">
                 <video id="player" controls playsinline preload="metadata"></video>
+                <div id="sub-overlay" class="sub-overlay" aria-hidden="true"></div>
                 <div id="stage-hud" class="stage-hud" aria-hidden="true"></div>
 
                 <button id="skip-intro-btn" class="skip-intro" type="button" hidden>
@@ -152,17 +153,117 @@
                 </div>
 
                 <div id="sub-panel" class="sub-panel" hidden>
-                    <div class="sub-panel-row">
-                        <span class="sub-panel-label">Cỡ chữ phụ đề</span>
-                        <button class="chip-btn sub-size-btn" type="button" data-sub-size="small">Nhỏ</button>
-                        <button class="chip-btn sub-size-btn is-on" type="button" data-sub-size="medium">Vừa</button>
-                        <button class="chip-btn sub-size-btn" type="button" data-sub-size="large">Lớn</button>
+                    <div class="sub-panel-head">
+                        <span class="sub-panel-title">Tùy chỉnh hiển thị phụ đề</span>
+                        <button id="sub-style-reset" class="btn btn-ghost btn-sm" type="button">Khôi phục mặc định</button>
                     </div>
-                    <div class="sub-panel-row">
+
+                    <div id="sub-preview-stage" class="sub-preview-stage" aria-label="Xem trước phụ đề">
+                        <div id="sub-preview-overlay" class="sub-preview-overlay" data-bg="none">
+                            <span id="sub-preview-line" class="sub-preview-line">Phụ đề mẫu — Chữ trắng, không nền, đổ bóng nhẹ<br><i>Hiển thị sắc nét trên mọi khung hình</i></span>
+                        </div>
+                    </div>
+
+                    <div class="sub-tune-grid">
+                        <div class="sub-control-card">
+                            <div class="sub-control-head">
+                                <span class="sub-control-label">Kích thước</span>
+                                <span id="sub-size-val" class="sub-control-val">100%</span>
+                            </div>
+                            <div class="sub-control-chips">
+                                <button class="chip-btn sub-size-btn" type="button" data-sub-size="80">Nhỏ</button>
+                                <button class="chip-btn sub-size-btn is-on" type="button" data-sub-size="100">Vừa</button>
+                                <button class="chip-btn sub-size-btn" type="button" data-sub-size="130">Lớn</button>
+                                <button class="chip-btn sub-size-btn" type="button" data-sub-size="160">Rất lớn</button>
+                            </div>
+                            <input id="sub-size-range" class="sub-range" type="range" min="60" max="200" step="5" value="100" aria-label="Tỉ lệ kích thước phụ đề">
+                        </div>
+
+                        <div class="sub-control-card">
+                            <div class="sub-control-head">
+                                <span class="sub-control-label">Vị trí (độ cao)</span>
+                                <span id="sub-pos-val" class="sub-control-val">10%</span>
+                            </div>
+                            <div class="sub-control-chips">
+                                <button class="chip-btn sub-pos-btn" type="button" data-sub-pos="6">Thấp</button>
+                                <button class="chip-btn sub-pos-btn is-on" type="button" data-sub-pos="10">Vừa</button>
+                                <button class="chip-btn sub-pos-btn" type="button" data-sub-pos="22">Cao</button>
+                                <button class="chip-btn sub-pos-btn" type="button" data-sub-pos="85">Trên cùng</button>
+                            </div>
+                            <input id="sub-pos-range" class="sub-range" type="range" min="4" max="88" step="1" value="10" aria-label="Vị trí độ cao phụ đề">
+                        </div>
+
+                        <div class="sub-control-card">
+                            <div class="sub-control-head">
+                                <span class="sub-control-label">Màu chữ</span>
+                            </div>
+                            <div class="sub-color-row" role="group" aria-label="Chọn màu chữ phụ đề">
+                                <button class="sub-color-swatch is-on" type="button" data-sub-color="#ffffff" style="--swatch:#ffffff" title="Trắng" aria-label="Màu trắng"></button>
+                                <button class="sub-color-swatch" type="button" data-sub-color="#ffd859" style="--swatch:#ffd859" title="Vàng" aria-label="Màu vàng"></button>
+                                <button class="sub-color-swatch" type="button" data-sub-color="#9be7ff" style="--swatch:#9be7ff" title="Xanh nhạt" aria-label="Màu xanh nhạt"></button>
+                                <button class="sub-color-swatch" type="button" data-sub-color="#a7f3d0" style="--swatch:#a7f3d0" title="Xanh ngọc" aria-label="Màu xanh ngọc"></button>
+                                <button class="sub-color-swatch" type="button" data-sub-color="#fbcfe8" style="--swatch:#fbcfe8" title="Hồng phấn" aria-label="Màu hồng phấn"></button>
+                            </div>
+                        </div>
+
+                        <div class="sub-control-card">
+                            <div class="sub-control-head">
+                                <span class="sub-control-label">Nền phụ đề</span>
+                            </div>
+                            <div class="sub-control-chips">
+                                <button class="chip-btn sub-bg-btn is-on" type="button" data-sub-bg="none">Không nền</button>
+                                <button class="chip-btn sub-bg-btn" type="button" data-sub-bg="soft">Đen mờ</button>
+                                <button class="chip-btn sub-bg-btn" type="button" data-sub-bg="dark">Đen đậm</button>
+                                <button class="chip-btn sub-bg-btn" type="button" data-sub-bg="glass">Kính mờ</button>
+                            </div>
+                        </div>
+
+                        <div class="sub-control-card">
+                            <div class="sub-control-head">
+                                <span class="sub-control-label">Đổ bóng / Viền</span>
+                            </div>
+                            <div class="sub-control-chips">
+                                <button class="chip-btn sub-shadow-btn is-on" type="button" data-sub-shadow="soft">Bóng nhẹ</button>
+                                <button class="chip-btn sub-shadow-btn" type="button" data-sub-shadow="outline">Viền đậm</button>
+                                <button class="chip-btn sub-shadow-btn" type="button" data-sub-shadow="strong">Bóng đậm</button>
+                                <button class="chip-btn sub-shadow-btn" type="button" data-sub-shadow="none">Không</button>
+                            </div>
+                        </div>
+
+                        <div class="sub-control-card">
+                            <div class="sub-control-head">
+                                <span class="sub-control-label">Phông &amp; Độ đậm</span>
+                            </div>
+                            <div class="sub-font-row">
+                                <select id="sub-font-select" class="select sub-font-select" aria-label="Phông chữ phụ đề">
+                                    <option value="sans" selected>Không chân (Be Vietnam Pro)</option>
+                                    <option value="serif">Có chân (Serif)</option>
+                                    <option value="mono">Nét đều (Monospace)</option>
+                                </select>
+                                <div class="sub-control-chips">
+                                    <button class="chip-btn sub-weight-btn" type="button" data-sub-weight="400">Thường</button>
+                                    <button class="chip-btn sub-weight-btn is-on" type="button" data-sub-weight="600">Vừa</button>
+                                    <button class="chip-btn sub-weight-btn" type="button" data-sub-weight="700">Đậm</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="sub-control-card sub-control-wide">
+                            <div class="sub-control-head">
+                                <span class="sub-control-label">Độ mờ chữ</span>
+                                <span id="sub-opacity-val" class="sub-control-val">100%</span>
+                            </div>
+                            <input id="sub-opacity-range" class="sub-range" type="range" min="50" max="100" step="5" value="100" aria-label="Độ mờ chữ phụ đề">
+                        </div>
+                    </div>
+
+                    <div class="sub-panel-row sub-sync-row">
                         <span class="sub-panel-label">Đồng bộ thời gian</span>
-                        <button id="sub-earlier-btn" class="btn btn-ghost btn-sm" type="button">-0.5s (Sớm hơn)</button>
-                        <span id="sub-offset-label" class="meta-strong" style="min-width:64px;text-align:center;">0.0s</span>
-                        <button id="sub-later-btn" class="btn btn-ghost btn-sm" type="button">+0.5s (Trễ hơn)</button>
+                        <button id="sub-earlier-btn" class="btn btn-ghost btn-sm" type="button">-0.5s</button>
+                        <button id="sub-earlier-fine" class="btn btn-ghost btn-sm" type="button">-0.1s</button>
+                        <span id="sub-offset-label" class="meta-strong" style="min-width:60px;text-align:center;">0.0s</span>
+                        <button id="sub-later-fine" class="btn btn-ghost btn-sm" type="button">+0.1s</button>
+                        <button id="sub-later-btn" class="btn btn-ghost btn-sm" type="button">+0.5s</button>
                         <button id="sub-offset-reset" class="btn btn-ghost btn-sm" type="button">Đặt lại 0s</button>
                     </div>
                 </div>

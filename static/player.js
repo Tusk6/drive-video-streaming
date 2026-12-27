@@ -6,6 +6,7 @@
     const clear = RN.clear;
 
     const SUB_SIZE_KEY = "rn_subtitle_size";
+    const SUB_PREFS_KEY = "rn_subtitle_prefs_v1";
     const ctx = JSON.parse(document.getElementById("watch-context").textContent || "{}");
     const video = ctx.video || {};
     const title = ctx.title || {};
@@ -18,7 +19,9 @@
     document.body.style.setProperty("--h1", watchHue.h1);
     document.body.style.setProperty("--h2", watchHue.h2);
 
+    const stageEl = document.getElementById("stage");
     const player = document.getElementById("player");
+    const subOverlay = document.getElementById("sub-overlay");
     const stageHud = document.getElementById("stage-hud");
     const skipIntroBtn = document.getElementById("skip-intro-btn");
     const upnextCard = document.getElementById("upnext-card");
@@ -56,8 +59,21 @@
     const subManageLabel = document.getElementById("sub-manage-label");
     const subTuneBtn = document.getElementById("sub-tune-btn");
     const subPanel = document.getElementById("sub-panel");
+    const subStyleReset = document.getElementById("sub-style-reset");
+    const subPreviewStage = document.getElementById("sub-preview-stage");
+    const subPreviewOverlay = document.getElementById("sub-preview-overlay");
+    const subPreviewLine = document.getElementById("sub-preview-line");
+    const subSizeRange = document.getElementById("sub-size-range");
+    const subSizeVal = document.getElementById("sub-size-val");
+    const subPosRange = document.getElementById("sub-pos-range");
+    const subPosVal = document.getElementById("sub-pos-val");
+    const subFontSelect = document.getElementById("sub-font-select");
+    const subOpacityRange = document.getElementById("sub-opacity-range");
+    const subOpacityVal = document.getElementById("sub-opacity-val");
     const subEarlierBtn = document.getElementById("sub-earlier-btn");
+    const subEarlierFine = document.getElementById("sub-earlier-fine");
     const subLaterBtn = document.getElementById("sub-later-btn");
+    const subLaterFine = document.getElementById("sub-later-fine");
     const subOffsetReset = document.getElementById("sub-offset-reset");
     const subOffsetLabel = document.getElementById("sub-offset-label");
     const markIntroBtn = document.getElementById("mark-intro-btn");
@@ -86,6 +102,7 @@
     let subtitleOffset = 0;
     let currentSubtitles = Array.isArray(video.subtitles) ? video.subtitles.slice() : [];
     let activeSubKey = currentSubtitles.length > 0 ? currentSubtitles[0].key : "";
+    let lastShownSubKey = activeSubKey;
     let oauthConfigured = false;
     let progressMap = {};
     let autoSkippedIntro = false;
@@ -176,6 +193,331 @@
         player.poster = video.thumb_large || title.backdrop;
     }
 
+    const DEFAULT_SUB_PREFS = {
+        size: 100,
+        position: 10,
+        color: "#ffffff",
+        bg: "none",
+        shadow: "soft",
+        font: "sans",
+        weight: "600",
+        opacity: 100,
+    };
+
+    const SUB_FONT_MAP = {
+        sans: '"Be Vietnam Pro", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+        serif: 'Georgia, "Times New Roman", "Noto Serif", serif',
+        mono: '"JetBrains Mono", "Cascadia Mono", Consolas, monospace',
+    };
+
+    const SUB_SHADOW_MAP = {
+        soft: "0 1px 2px rgba(0, 0, 0, 0.95), 0 2px 8px rgba(0, 0, 0, 0.75), 0 0 14px rgba(0, 0, 0, 0.45)",
+        outline: "-1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000, 0 2px 6px rgba(0, 0, 0, 0.85)",
+        strong: "0 2px 4px rgba(0, 0, 0, 1), 0 4px 12px rgba(0, 0, 0, 0.95), 0 0 22px rgba(0, 0, 0, 0.85)",
+        none: "none",
+    };
+
+    const SUB_NATIVE_BG_MAP = {
+        none: "transparent",
+        soft: "rgba(6, 10, 16, 0.42)",
+        dark: "rgba(6, 10, 16, 0.78)",
+        glass: "rgba(10, 16, 26, 0.62)",
+    };
+
+    const ALLOWED_SUB_COLORS = ["#ffffff", "#ffd859", "#9be7ff", "#a7f3d0", "#fbcfe8"];
+
+    function clampNum(val, min, max, fallback) {
+        const n = Number(val);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.max(min, Math.min(max, Math.round(n)));
+    }
+
+    function hexToRgba(hex, alpha) {
+        const clean = String(hex || "#ffffff").replace("#", "");
+        if (clean.length !== 6) return "rgba(255, 255, 255, " + alpha + ")";
+        const r = parseInt(clean.slice(0, 2), 16);
+        const g = parseInt(clean.slice(2, 4), 16);
+        const b = parseInt(clean.slice(4, 6), 16);
+        if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+            return "rgba(255, 255, 255, " + alpha + ")";
+        }
+        return "rgba(" + r + ", " + g + ", " + b + ", " + alpha + ")";
+    }
+
+    function loadSubPrefs() {
+        const stored = RN.store.json(SUB_PREFS_KEY, null);
+        if (stored && typeof stored === "object") {
+            return {
+                size: clampNum(stored.size, 60, 200, DEFAULT_SUB_PREFS.size),
+                position: clampNum(stored.position, 4, 88, DEFAULT_SUB_PREFS.position),
+                color: ALLOWED_SUB_COLORS.indexOf(String(stored.color || "").toLowerCase()) >= 0
+                    ? String(stored.color).toLowerCase()
+                    : DEFAULT_SUB_PREFS.color,
+                bg: Object.prototype.hasOwnProperty.call(SUB_NATIVE_BG_MAP, stored.bg)
+                    ? stored.bg
+                    : DEFAULT_SUB_PREFS.bg,
+                shadow: Object.prototype.hasOwnProperty.call(SUB_SHADOW_MAP, stored.shadow)
+                    ? stored.shadow
+                    : DEFAULT_SUB_PREFS.shadow,
+                font: Object.prototype.hasOwnProperty.call(SUB_FONT_MAP, stored.font)
+                    ? stored.font
+                    : DEFAULT_SUB_PREFS.font,
+                weight: ["400", "600", "700"].indexOf(String(stored.weight)) >= 0
+                    ? String(stored.weight)
+                    : DEFAULT_SUB_PREFS.weight,
+                opacity: clampNum(stored.opacity, 50, 100, DEFAULT_SUB_PREFS.opacity),
+            };
+        }
+        const legacySize = RN.store.get(SUB_SIZE_KEY, "");
+        const migrated = Object.assign({}, DEFAULT_SUB_PREFS);
+        if (legacySize === "small") migrated.size = 80;
+        else if (legacySize === "large") migrated.size = 130;
+        else if (legacySize === "medium") migrated.size = 100;
+        return migrated;
+    }
+
+    function saveSubPrefs(prefs) {
+        RN.store.setJson(SUB_PREFS_KEY, prefs);
+    }
+
+    let subPrefs = loadSubPrefs();
+    const boundTracks = new WeakSet();
+    const subStyleEl = document.createElement("style");
+    document.head.appendChild(subStyleEl);
+
+    function appendSafeCueNodes(targetEl, sourceNode) {
+        if (!sourceNode) return;
+        const nodes = sourceNode.childNodes ? Array.from(sourceNode.childNodes) : [sourceNode];
+        nodes.forEach(function (node) {
+            if (node.nodeType === Node.TEXT_NODE) {
+                const parts = String(node.nodeValue || "").split(/\r?\n/);
+                parts.forEach(function (part, idx) {
+                    if (idx > 0) targetEl.appendChild(document.createElement("br"));
+                    if (part) targetEl.appendChild(document.createTextNode(part));
+                });
+            } else if (node.nodeType === Node.ELEMENT_NODE) {
+                const tag = node.tagName.toUpperCase();
+                if (tag === "BR") {
+                    targetEl.appendChild(document.createElement("br"));
+                } else if (tag === "I" || tag === "B" || tag === "U") {
+                    const cleanEl = document.createElement(tag.toLowerCase());
+                    appendSafeCueNodes(cleanEl, node);
+                    targetEl.appendChild(cleanEl);
+                } else {
+                    appendSafeCueNodes(targetEl, node);
+                }
+            }
+        });
+    }
+
+    function isNativeSubtitleMode() {
+        return (document.fullscreenElement === player) || (document.pictureInPictureElement === player);
+    }
+
+    function applyCuePositions() {
+        const linePct = Math.max(5, Math.min(94, 100 - subPrefs.position));
+        Array.from(player.textTracks).forEach(function (track) {
+            if (!track.cues) return;
+            Array.from(track.cues).forEach(function (cue) {
+                try {
+                    if ("snapToLines" in cue) cue.snapToLines = false;
+                    if ("line" in cue) cue.line = linePct;
+                } catch (_err) {}
+            });
+        });
+    }
+
+    function renderActiveSubtitles() {
+        if (!subOverlay) return;
+        clear(subOverlay);
+        if (subOverlay.hidden || isNativeSubtitleMode()) return;
+
+        const tracks = Array.from(player.textTracks);
+        const cues = [];
+        tracks.forEach(function (track) {
+            if (track.mode !== "showing" || !track.activeCues) return;
+            Array.from(track.activeCues).forEach(function (cue) {
+                cues.push(cue);
+            });
+        });
+
+        cues.forEach(function (cue) {
+            const lineEl = document.createElement("div");
+            lineEl.className = "sub-cue-line";
+            if (typeof cue.getCueAsHTML === "function") {
+                appendSafeCueNodes(lineEl, cue.getCueAsHTML());
+            } else {
+                appendSafeCueNodes(lineEl, document.createTextNode(cue.text || ""));
+            }
+            if (lineEl.childNodes.length > 0) {
+                subOverlay.appendChild(lineEl);
+            }
+        });
+    }
+
+    function syncSubtitleRenderMode() {
+        const useNative = isNativeSubtitleMode();
+        player.classList.toggle("use-custom-sub", !useNative);
+        if (subOverlay) subOverlay.hidden = useNative;
+        if (useNative) applyCuePositions();
+        renderActiveSubtitles();
+    }
+
+    function attachTrackListeners(track) {
+        if (!track || boundTracks.has(track)) return;
+        boundTracks.add(track);
+        track.addEventListener("cuechange", renderActiveSubtitles);
+    }
+
+    if (player.textTracks) {
+        Array.from(player.textTracks).forEach(attachTrackListeners);
+        player.textTracks.addEventListener("addtrack", function (e) {
+            if (e && e.track) attachTrackListeners(e.track);
+        });
+        player.textTracks.addEventListener("change", function () {
+            const trackEls = player.querySelectorAll("track");
+            let foundKey = "";
+            Array.from(player.textTracks).forEach(function (t, idx) {
+                if (t.mode === "showing") {
+                    const elNode = trackEls[idx];
+                    foundKey = elNode ? (elNode.dataset.subKey || "__native__") : "__native__";
+                }
+            });
+            activeSubKey = foundKey;
+            if (foundKey) lastShownSubKey = foundKey;
+            renderActiveSubtitles();
+        });
+    }
+
+    function updateStageWidthVar() {
+        if (!stageEl) return;
+        const w = Math.max(320, stageEl.clientWidth || 960);
+        stageEl.style.setProperty("--stage-w", w + "px");
+    }
+    updateStageWidthVar();
+    if (typeof ResizeObserver === "function" && stageEl) {
+        const stageRo = new ResizeObserver(updateStageWidthVar);
+        stageRo.observe(stageEl);
+    } else {
+        window.addEventListener("resize", updateStageWidthVar, { passive: true });
+    }
+
+    document.addEventListener("fullscreenchange", function () {
+        updateStageWidthVar();
+        syncSubtitleRenderMode();
+    });
+    player.addEventListener("enterpictureinpicture", syncSubtitleRenderMode);
+    player.addEventListener("leavepictureinpicture", syncSubtitleRenderMode);
+
+    function applySubPrefs(nextPrefs) {
+        subPrefs = Object.assign({}, DEFAULT_SUB_PREFS, nextPrefs || subPrefs);
+        saveSubPrefs(subPrefs);
+
+        const scaleStr = (subPrefs.size / 100).toFixed(2);
+        const fontVal = SUB_FONT_MAP[subPrefs.font] || SUB_FONT_MAP.sans;
+        const shadowVal = SUB_SHADOW_MAP[subPrefs.shadow] || SUB_SHADOW_MAP.soft;
+        const opacityVal = (subPrefs.opacity / 100).toFixed(2);
+        const nativeBg = SUB_NATIVE_BG_MAP[subPrefs.bg] || "transparent";
+        const nativeColor = hexToRgba(subPrefs.color, Number(opacityVal));
+
+        if (subOverlay) {
+            subOverlay.style.setProperty("--sub-scale", scaleStr);
+            subOverlay.style.setProperty("--sub-color", subPrefs.color);
+            subOverlay.style.setProperty("--sub-font", fontVal);
+            subOverlay.style.setProperty("--sub-weight", subPrefs.weight);
+            subOverlay.style.setProperty("--sub-opacity", opacityVal);
+            subOverlay.style.setProperty("--sub-shadow", shadowVal);
+            subOverlay.dataset.bg = subPrefs.bg;
+            if (subPrefs.position >= 75) {
+                subOverlay.style.top = (100 - subPrefs.position) + "%";
+                subOverlay.style.bottom = "auto";
+            } else {
+                subOverlay.style.bottom = subPrefs.position + "%";
+                subOverlay.style.top = "auto";
+            }
+        }
+
+        if (subPreviewOverlay && subPreviewLine) {
+            subPreviewOverlay.dataset.bg = subPrefs.bg;
+            subPreviewOverlay.style.setProperty("--sub-scale", scaleStr);
+            subPreviewOverlay.style.setProperty("--sub-color", subPrefs.color);
+            subPreviewOverlay.style.setProperty("--sub-font", fontVal);
+            subPreviewOverlay.style.setProperty("--sub-weight", subPrefs.weight);
+            subPreviewOverlay.style.setProperty("--sub-opacity", opacityVal);
+            subPreviewOverlay.style.setProperty("--sub-shadow", shadowVal);
+            if (subPrefs.position >= 75) {
+                subPreviewOverlay.style.top = "12px";
+                subPreviewOverlay.style.bottom = "auto";
+            } else if (subPrefs.position >= 20) {
+                subPreviewOverlay.style.top = "50%";
+                subPreviewOverlay.style.bottom = "auto";
+                subPreviewOverlay.style.transform = "translateY(-50%)";
+            } else {
+                const mappedBottom = Math.max(8, Math.min(26, subPrefs.position));
+                subPreviewOverlay.style.bottom = mappedBottom + "px";
+                subPreviewOverlay.style.top = "auto";
+            }
+            if (subPrefs.position < 20 || subPrefs.position >= 75) {
+                subPreviewOverlay.style.transform = "";
+            }
+        }
+
+        const nativeFontPx = Math.round(22 * (subPrefs.size / 100));
+        const nativeFsPx = Math.round(34 * (subPrefs.size / 100));
+        subStyleEl.textContent =
+            "#player:not(.use-custom-sub)::cue {" +
+            " font-family: " + fontVal + ";" +
+            " font-weight: " + subPrefs.weight + ";" +
+            " font-size: " + nativeFontPx + "px;" +
+            " color: " + nativeColor + ";" +
+            " background-color: " + nativeBg + ";" +
+            " text-shadow: " + shadowVal + ";" +
+            "}" +
+            "#player:not(.use-custom-sub):fullscreen::cue {" +
+            " font-size: " + nativeFsPx + "px;" +
+            "}";
+
+        if (isNativeSubtitleMode()) applyCuePositions();
+
+        if (subSizeRange) subSizeRange.value = String(subPrefs.size);
+        if (subSizeVal) subSizeVal.textContent = subPrefs.size + "%";
+        document.querySelectorAll(".sub-size-btn").forEach(function (btn) {
+            btn.classList.toggle("is-on", Number(btn.dataset.subSize) === subPrefs.size);
+        });
+
+        if (subPosRange) subPosRange.value = String(subPrefs.position);
+        if (subPosVal) {
+            subPosVal.textContent = subPrefs.position >= 75
+                ? "Trên (" + subPrefs.position + "%)"
+                : subPrefs.position + "%";
+        }
+        document.querySelectorAll(".sub-pos-btn").forEach(function (btn) {
+            btn.classList.toggle("is-on", Number(btn.dataset.subPos) === subPrefs.position);
+        });
+
+        document.querySelectorAll(".sub-color-swatch").forEach(function (btn) {
+            const match = String(btn.dataset.subColor || "").toLowerCase() === subPrefs.color;
+            btn.classList.toggle("is-on", match);
+            btn.setAttribute("aria-pressed", match ? "true" : "false");
+        });
+
+        document.querySelectorAll(".sub-bg-btn").forEach(function (btn) {
+            btn.classList.toggle("is-on", btn.dataset.subBg === subPrefs.bg);
+        });
+
+        document.querySelectorAll(".sub-shadow-btn").forEach(function (btn) {
+            btn.classList.toggle("is-on", btn.dataset.subShadow === subPrefs.shadow);
+        });
+
+        if (subFontSelect) subFontSelect.value = subPrefs.font;
+        document.querySelectorAll(".sub-weight-btn").forEach(function (btn) {
+            btn.classList.toggle("is-on", btn.dataset.subWeight === subPrefs.weight);
+        });
+
+        if (subOpacityRange) subOpacityRange.value = String(subPrefs.opacity);
+        if (subOpacityVal) subOpacityVal.textContent = subPrefs.opacity + "%";
+    }
+
     function updateSubManageButton() {
         const count = currentSubtitles.length;
         const hasLocal = Boolean(document.getElementById("local-user-track"));
@@ -187,8 +529,11 @@
 
     function activateTrackByKey(targetKey) {
         activeSubKey = targetKey || "";
+        if (targetKey) lastShownSubKey = targetKey;
+        const trackEls = player.querySelectorAll("track");
         Array.from(player.textTracks).forEach(function (t, idx) {
-            const trackEl = player.querySelectorAll("track")[idx];
+            attachTrackListeners(t);
+            const trackEl = trackEls[idx];
             const elKey = trackEl ? (trackEl.dataset.subKey || "") : "";
             if (targetKey) {
                 t.mode = elKey === targetKey ? "showing" : "disabled";
@@ -196,6 +541,8 @@
                 t.mode = "disabled";
             }
         });
+        if (isNativeSubtitleMode()) applyCuePositions();
+        renderActiveSubtitles();
     }
 
     function syncPlayerSubtitles(list, activateKey) {
@@ -209,6 +556,7 @@
                 ? activeSubKey
                 : (currentSubtitles[0] ? currentSubtitles[0].key : ""));
         activeSubKey = targetKey;
+        if (targetKey) lastShownSubKey = targetKey;
 
         currentSubtitles.forEach(function (sub, idx) {
             const track = el("track", {
@@ -223,8 +571,10 @@
                 if (activeSubKey === sub.key) {
                     activateTrackByKey(sub.key);
                 }
+                if (isNativeSubtitleMode()) applyCuePositions();
             }, { once: true });
             player.appendChild(track);
+            if (track.track) attachTrackListeners(track.track);
         });
 
         setTimeout(function () {
@@ -233,32 +583,80 @@
             }
             subtitleOffset = 0;
             subOffsetLabel.textContent = "0.0s";
+            renderActiveSubtitles();
         }, 80);
         updateSubManageButton();
     }
 
+    syncSubtitleRenderMode();
+    applySubPrefs(subPrefs);
     syncPlayerSubtitles(currentSubtitles, activeSubKey);
 
-    /* Subtitle Size & Sync Offset ------------------------------------------ */
-    const subStyleEl = document.createElement("style");
-    document.head.appendChild(subStyleEl);
-
-    function applySubSize(sizeName) {
-        const sizes = { small: "16px", medium: "21px", large: "27px" };
-        const px = sizes[sizeName] || "21px";
-        subStyleEl.textContent =
-            "video::cue { font-size: " + px + "; background: rgba(7, 11, 17, 0.72); color: #eef2f7; }";
-        RN.store.set(SUB_SIZE_KEY, sizeName);
-        document.querySelectorAll(".sub-size-btn").forEach(function (btn) {
-            btn.classList.toggle("is-on", btn.dataset.subSize === sizeName);
-        });
-    }
-    applySubSize(RN.store.get(SUB_SIZE_KEY, "medium"));
+    /* Subtitle Customization Controls & Time Sync ------------------------- */
     document.querySelectorAll(".sub-size-btn").forEach(function (btn) {
         btn.addEventListener("click", function () {
-            applySubSize(btn.dataset.subSize);
+            applySubPrefs(Object.assign({}, subPrefs, { size: clampNum(btn.dataset.subSize, 60, 200, 100) }));
         });
     });
+    if (subSizeRange) {
+        subSizeRange.addEventListener("input", function () {
+            applySubPrefs(Object.assign({}, subPrefs, { size: clampNum(subSizeRange.value, 60, 200, 100) }));
+        });
+    }
+
+    document.querySelectorAll(".sub-pos-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            applySubPrefs(Object.assign({}, subPrefs, { position: clampNum(btn.dataset.subPos, 4, 88, 10) }));
+        });
+    });
+    if (subPosRange) {
+        subPosRange.addEventListener("input", function () {
+            applySubPrefs(Object.assign({}, subPrefs, { position: clampNum(subPosRange.value, 4, 88, 10) }));
+        });
+    }
+
+    document.querySelectorAll(".sub-color-swatch").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            applySubPrefs(Object.assign({}, subPrefs, { color: btn.dataset.subColor || "#ffffff" }));
+        });
+    });
+
+    document.querySelectorAll(".sub-bg-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            applySubPrefs(Object.assign({}, subPrefs, { bg: btn.dataset.subBg || "none" }));
+        });
+    });
+
+    document.querySelectorAll(".sub-shadow-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            applySubPrefs(Object.assign({}, subPrefs, { shadow: btn.dataset.subShadow || "soft" }));
+        });
+    });
+
+    if (subFontSelect) {
+        subFontSelect.addEventListener("change", function () {
+            applySubPrefs(Object.assign({}, subPrefs, { font: subFontSelect.value || "sans" }));
+        });
+    }
+
+    document.querySelectorAll(".sub-weight-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            applySubPrefs(Object.assign({}, subPrefs, { weight: btn.dataset.subWeight || "600" }));
+        });
+    });
+
+    if (subOpacityRange) {
+        subOpacityRange.addEventListener("input", function () {
+            applySubPrefs(Object.assign({}, subPrefs, { opacity: clampNum(subOpacityRange.value, 50, 100, 100) }));
+        });
+    }
+
+    if (subStyleReset) {
+        subStyleReset.addEventListener("click", function () {
+            applySubPrefs(DEFAULT_SUB_PREFS);
+            RN.toast("Đã khôi phục kiểu phụ đề mặc định");
+        });
+    }
 
     function shiftSubtitles(deltaSec) {
         const nextOffset = Math.round((subtitleOffset + deltaSec) * 10) / 10;
@@ -273,6 +671,7 @@
                 cue.endTime = Math.max(cue.startTime + 0.2, cue.endTime + appliedDelta);
             });
         });
+        renderActiveSubtitles();
     }
 
     subTuneBtn.addEventListener("click", function () {
@@ -280,6 +679,8 @@
         subTuneBtn.classList.toggle("is-on", !subPanel.hidden);
     });
     subEarlierBtn.addEventListener("click", function () { shiftSubtitles(-0.5); });
+    if (subEarlierFine) subEarlierFine.addEventListener("click", function () { shiftSubtitles(-0.1); });
+    if (subLaterFine) subLaterFine.addEventListener("click", function () { shiftSubtitles(0.1); });
     subLaterBtn.addEventListener("click", function () { shiftSubtitles(0.5); });
     subOffsetReset.addEventListener("click", function () {
         if (subtitleOffset !== 0) shiftSubtitles(-subtitleOffset);
@@ -961,13 +1362,16 @@
 
     player.addEventListener("timeupdate", function () {
         checkSkipIntro();
+        renderActiveSubtitles();
         saveProgress(false);
     });
     player.addEventListener("seeked", function () {
         cancelUpNext();
         checkSkipIntro();
+        renderActiveSubtitles();
         saveProgress(true);
     });
+    player.addEventListener("emptied", renderActiveSubtitles);
     player.addEventListener("pause", function () {
         if (!player.ended) saveProgress(true);
     });
@@ -1115,8 +1519,32 @@
             flashHud(player.muted ? "Đã tắt tiếng" : "Đã bật tiếng");
         } else if (key === "f") {
             e.preventDefault();
-            if (document.fullscreenElement) document.exitFullscreen().catch(function () {});
-            else player.requestFullscreen().catch(function () {});
+            if (document.fullscreenElement) {
+                document.exitFullscreen().catch(function () {});
+            } else if (stageEl && stageEl.requestFullscreen) {
+                stageEl.requestFullscreen().catch(function () {
+                    player.requestFullscreen().catch(function () {});
+                });
+            } else {
+                player.requestFullscreen().catch(function () {});
+            }
+        } else if (key === "c") {
+            e.preventDefault();
+            if (activeSubKey) {
+                activateTrackByKey("");
+                flashHud("Phụ đề: Tắt");
+            } else {
+                const hasLocal = Boolean(document.getElementById("local-user-track"));
+                const restoreKey = (lastShownSubKey && (lastShownSubKey === "__local__" ? hasLocal : currentSubtitles.some(function (s) { return s.key === lastShownSubKey; })))
+                    ? lastShownSubKey
+                    : (hasLocal ? "__local__" : (currentSubtitles[0] ? currentSubtitles[0].key : ""));
+                if (restoreKey) {
+                    activateTrackByKey(restoreKey);
+                    flashHud("Phụ đề: Bật");
+                } else {
+                    flashHud("Video chưa có phụ đề");
+                }
+            }
         } else if (key === "t") {
             e.preventDefault();
             theaterBtn.click();
@@ -1144,6 +1572,7 @@
             ["Tăng / Giảm âm lượng", ["↑", "↓"]],
             ["Tắt / Bật tiếng", ["M"]],
             ["Toàn màn hình / Chế độ rạp", ["F", "T"]],
+            ["Bật / Tắt phụ đề", ["C"]],
             ["Hình trong hình (PiP)", ["P"]],
             ["Bỏ qua giới thiệu", ["I"]],
             ["Tập tiếp theo / Tập trước", ["N", "Shift N"]],
